@@ -1,0 +1,15 @@
+{
+  "name": "duckdb-dq",
+  "owner": {
+    "name": "alitrack",
+    "url": "https://github.com/alitrack"
+  },
+  "plugins": [
+    {
+      "name": "duckdb-dq",
+      "description": "Verified SQL knowledge for the dq DuckDB extension: data-quality expect_* assertions, profiling, JSON rule sets, and persisted quality reports",
+      "source": "./duckdb-dq",
+      "category": "data"
+    }
+  ]
+}

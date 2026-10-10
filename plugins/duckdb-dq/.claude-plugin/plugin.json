@@ -1,0 +1,9 @@
+{
+  "name": "duckdb-dq",
+  "version": "0.1.0",
+  "description": "Verified, source-checked SQL knowledge for the dq (data quality) DuckDB extension. Two skills: SQL-native expect_* assertions with JSON rule sets, and profiling / suggested rules / persisted reports.",
+  "author": {
+    "name": "alitrack"
+  },
+  "homepage": "https://github.com/alitrack/duckdb_dq"
+}
