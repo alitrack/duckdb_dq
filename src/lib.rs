@@ -939,7 +939,7 @@ fn suggest_bind(bind: &BindInfo, table: &str) -> Result<SuggestState, ExtensionE
                     col.clone(),
                     if null_pct > 50.0 { "high" } else { "medium" }.into(),
                     format!("{:.0}% of values are NULL", null_pct),
-                    format!(r#"{{"column": "{}"}}"#, col),
+                    serde_json::json!({"column": col}).to_string(),
                 ));
             }
 
@@ -950,7 +950,7 @@ fn suggest_bind(bind: &BindInfo, table: &str) -> Result<SuggestState, ExtensionE
                     col.clone(),
                     "medium".into(),
                     format!("column has only {:.0} distinct values (likely constant/flag)", distinct),
-                    format!(r#"{{"column": "{}", "value_set": []}}"#, col),
+                    serde_json::json!({"column": col, "values": []}).to_string(),
                 ));
             }
 
@@ -964,7 +964,7 @@ fn suggest_bind(bind: &BindInfo, table: &str) -> Result<SuggestState, ExtensionE
                         "{:.0} rows but only {:.0} distinct values — check for accidental duplication",
                         count, distinct
                     ),
-                    format!(r#"{{"column": "{}"}}"#, col),
+                    serde_json::json!({"column": col}).to_string(),
                 ));
             }
         }
@@ -1007,8 +1007,23 @@ fn validate_expectations_bind(
 
 // ─── dq_run(name, table, json) → scalar, persists report ───────────────
 
+unsafe extern "C" fn disconnect_fn(
+    info: duckdb_function_info,
+    input: duckdb_data_chunk,
+    output: duckdb_vector,
+) {
+    // SAFETY: the scalar registration retains a boxed Engine for this callback.
+    let data = unsafe { libduckdb_sys::duckdb_scalar_function_get_extra_info(info) };
+    let db = unsafe { &*data.cast::<engine::Engine>() };
+    let mut writer = unsafe { VectorWriter::new(output) };
+    let count = unsafe { libduckdb_sys::duckdb_data_chunk_get_size(input) } as usize;
+    for i in 0..count {
+        unsafe { writer.write_bool(i, db.disconnect()) };
+    }
+}
+
 unsafe extern "C" fn dq_run_fn(
-    _info: duckdb_function_info,
+    info: duckdb_function_info,
     input: duckdb_data_chunk,
     output: duckdb_vector,
 ) {
@@ -1018,15 +1033,23 @@ unsafe extern "C" fn dq_run_fn(
     let reader1 = unsafe { VectorReader::new(input, 1) };
     let reader2 = unsafe { VectorReader::new(input, 2) };
     let mut writer = unsafe { VectorWriter::new(output) };
-    if reader0.row_count() == 0 || unsafe { !reader0.is_valid(0) } {
-        unsafe { writer.write_str(0, "Error: no input") };
-        return;
+    // SAFETY: the scalar registration retains a boxed Engine for this callback.
+    let data = unsafe { libduckdb_sys::duckdb_scalar_function_get_extra_info(info) };
+    let db = unsafe { &*data.cast::<engine::Engine>() };
+    for i in 0..reader0.row_count() {
+        if unsafe { !reader0.is_valid(i) || !reader1.is_valid(i) || !reader2.is_valid(i) } {
+            unsafe { writer.set_null(i) };
+            continue;
+        }
+        let msg = db.scope(|| unsafe {
+            persist_report(reader0.read_str(i), reader1.read_str(i), reader2.read_str(i))
+        }).unwrap_or_else(|err| format!("dq_run failed: {err}"));
+        unsafe { writer.write_str(i, &msg) };
     }
-    let name = unsafe { reader0.read_str(0).to_string() };
-    let table = unsafe { reader1.read_str(0).to_string() };
-    let rules_json = unsafe { reader2.read_str(0).to_string() };
+}
 
-    let results = validate::run_rules(&table, &rules_json);
+fn persist_report(name: &str, table: &str, rules_json: &str) -> String {
+    let results = validate::run_rules(table, rules_json);
     let (passed, failed, errors) = validate::summarize(&results);
     let total = results.len();
     let passed_all = failed == 0 && errors == 0;
@@ -1041,20 +1064,19 @@ unsafe extern "C" fn dq_run_fn(
     let insert_sql = format!(
         "CREATE TABLE IF NOT EXISTS dq_reports(name VARCHAR, table_name VARCHAR, rules VARCHAR, summary VARCHAR, passed BOOLEAN, run_at TIMESTAMP DEFAULT now()); \
          INSERT INTO dq_reports(name, table_name, rules, summary, passed) VALUES ('{}', '{}', '{}', '{}', {})",
-        esc(&name),
-        esc(&table),
-        esc(&rules_json),
+        esc(name),
+        esc(table),
+        esc(rules_json),
         esc(&summary.to_string()),
         if passed_all { "true" } else { "false" },
     );
-    let msg = match engine::run_exec(&insert_sql) {
+    match engine::run_exec(&insert_sql) {
         Ok(()) => format!(
             "dq_run '{}': {}/{} passed, {} failed, {} errors",
             name, passed, total, failed, errors
         ),
         Err(e) => format!("dq_run '{}' failed: {}", name, e),
-    };
-    unsafe { writer.write_str(0, &msg) };
+    }
 }
 
 // ─── dq_dashboard(table, rules_json) → table: dash-compatible JSON + summary ──
@@ -1348,27 +1370,27 @@ fn register(con: &Connection) -> Result<(), ExtensionError> {
     let raw_con = con.as_raw_connection();
 
     // Persistent secondary connection for query execution
-    engine::init_early(con);
+    let db = engine::Engine::connect(con)?;
 
     // expect_not_null(table, col)
     let tf = TableFunctionBuilder::new("expect_not_null")
         .param(TypeId::Varchar).param(TypeId::Varchar)
-        .with_state::<AssertionState, _>(move |bind| {
+        .with_state::<AssertionState, _>(db.bind(move |bind| {
             let table = unsafe { bind.get_parameter_value(0) }.as_str().unwrap_or_default().to_string();
             let column = unsafe { bind.get_parameter_value(1) }.as_str().unwrap_or_default().to_string();
             expect_not_null_bind(bind, &table, &column)
-        })
+        }))
         .scan(write_assertion).build()?;
     unsafe { let _ = con.register_table(tf); }
 
     // expect_unique(table, col)
     let tf = TableFunctionBuilder::new("expect_unique")
         .param(TypeId::Varchar).param(TypeId::Varchar)
-        .with_state::<AssertionState, _>(move |bind| {
+        .with_state::<AssertionState, _>(db.bind(move |bind| {
             let table = unsafe { bind.get_parameter_value(0) }.as_str().unwrap_or_default().to_string();
             let column = unsafe { bind.get_parameter_value(1) }.as_str().unwrap_or_default().to_string();
             expect_unique_bind(bind, &table, &column)
-        })
+        }))
         .scan(write_assertion).build()?;
     unsafe { let _ = con.register_table(tf); }
 
@@ -1376,73 +1398,73 @@ fn register(con: &Connection) -> Result<(), ExtensionError> {
     let tf = TableFunctionBuilder::new("expect_in_range")
         .param(TypeId::Varchar).param(TypeId::Varchar)
         .param(TypeId::Double).param(TypeId::Double)
-        .with_state::<AssertionState, _>(move |bind| {
+        .with_state::<AssertionState, _>(db.bind(move |bind| {
             let table = unsafe { bind.get_parameter_value(0) }.as_str().unwrap_or_default().to_string();
             let column = unsafe { bind.get_parameter_value(1) }.as_str().unwrap_or_default().to_string();
             let lo = unsafe { bind.get_parameter_value(2) }.as_f64_or(f64::MIN);
             let hi = unsafe { bind.get_parameter_value(3) }.as_f64_or(f64::MAX);
             expect_in_range_bind(bind, &table, &column, lo, hi)
-        })
+        }))
         .scan(write_assertion).build()?;
     unsafe { let _ = con.register_table(tf); }
 
     // expect_row_count_between(table, lo, hi)
     let tf = TableFunctionBuilder::new("expect_row_count_between")
         .param(TypeId::Varchar).param(TypeId::BigInt).param(TypeId::BigInt)
-        .with_state::<AssertionState, _>(move |bind| {
+        .with_state::<AssertionState, _>(db.bind(move |bind| {
             let table = unsafe { bind.get_parameter_value(0) }.as_str().unwrap_or_default().to_string();
             let lo = unsafe { bind.get_parameter_value(1) }.as_i64_or(0);
             let hi = unsafe { bind.get_parameter_value(2) }.as_i64_or(i64::MAX);
             expect_row_count_between_bind(bind, &table, lo, hi)
-        })
+        }))
         .scan(write_assertion).build()?;
     unsafe { let _ = con.register_table(tf); }
 
     // expect_accepted_values(table, col, 'a,b,c')
     let tf = TableFunctionBuilder::new("expect_accepted_values")
         .param(TypeId::Varchar).param(TypeId::Varchar).param(TypeId::Varchar)
-        .with_state::<AssertionState, _>(move |bind| {
+        .with_state::<AssertionState, _>(db.bind(move |bind| {
             let table = unsafe { bind.get_parameter_value(0) }.as_str().unwrap_or_default().to_string();
             let column = unsafe { bind.get_parameter_value(1) }.as_str().unwrap_or_default().to_string();
             let values = unsafe { bind.get_parameter_value(2) }.as_str().unwrap_or_default().to_string();
             expect_accepted_values_bind(bind, &table, &column, &values)
-        })
+        }))
         .scan(write_assertion).build()?;
     unsafe { let _ = con.register_table(tf); }
 
     // expect_match_regex(table, col, pattern)
     let tf = TableFunctionBuilder::new("expect_match_regex")
         .param(TypeId::Varchar).param(TypeId::Varchar).param(TypeId::Varchar)
-        .with_state::<AssertionState, _>(move |bind| {
+        .with_state::<AssertionState, _>(db.bind(move |bind| {
             let table = unsafe { bind.get_parameter_value(0) }.as_str().unwrap_or_default().to_string();
             let column = unsafe { bind.get_parameter_value(1) }.as_str().unwrap_or_default().to_string();
             let pattern = unsafe { bind.get_parameter_value(2) }.as_str().unwrap_or_default().to_string();
             expect_match_regex_bind(bind, &table, &column, &pattern)
-        })
+        }))
         .scan(write_assertion).build()?;
     unsafe { let _ = con.register_table(tf); }
 
     // expect_relationship(table, col, to_table, to_col)
     let tf = TableFunctionBuilder::new("expect_relationship")
         .param(TypeId::Varchar).param(TypeId::Varchar).param(TypeId::Varchar).param(TypeId::Varchar)
-        .with_state::<AssertionState, _>(move |bind| {
+        .with_state::<AssertionState, _>(db.bind(move |bind| {
             let table = unsafe { bind.get_parameter_value(0) }.as_str().unwrap_or_default().to_string();
             let column = unsafe { bind.get_parameter_value(1) }.as_str().unwrap_or_default().to_string();
             let to_table = unsafe { bind.get_parameter_value(2) }.as_str().unwrap_or_default().to_string();
             let to_col = unsafe { bind.get_parameter_value(3) }.as_str().unwrap_or_default().to_string();
             expect_relationship_bind(bind, &table, &column, &to_table, &to_col)
-        })
+        }))
         .scan(write_assertion).build()?;
     unsafe { let _ = con.register_table(tf); }
 
     // expect_custom_sql(table, where_clause)
     let tf = TableFunctionBuilder::new("expect_custom_sql")
         .param(TypeId::Varchar).param(TypeId::Varchar)
-        .with_state::<AssertionState, _>(move |bind| {
+        .with_state::<AssertionState, _>(db.bind(move |bind| {
             let table = unsafe { bind.get_parameter_value(0) }.as_str().unwrap_or_default().to_string();
             let where_sql = unsafe { bind.get_parameter_value(1) }.as_str().unwrap_or_default().to_string();
             expect_custom_sql_bind(bind, &table, &where_sql)
-        })
+        }))
         .scan(write_assertion).build()?;
     unsafe { let _ = con.register_table(tf); }
 
@@ -1453,14 +1475,14 @@ fn register(con: &Connection) -> Result<(), ExtensionError> {
             let tf = TableFunctionBuilder::new($fn_name)
                 .param(TypeId::Varchar).param(TypeId::Varchar)
                 .param(TypeId::Double).param(TypeId::Double)
-                .with_state::<AssertionState, _>(move |bind| {
+                .with_state::<AssertionState, _>(db.bind(move |bind| {
                     let table = unsafe { bind.get_parameter_value(0) }.as_str().unwrap_or_default().to_string();
                     let column = unsafe { bind.get_parameter_value(1) }.as_str().unwrap_or_default().to_string();
                     let lo = unsafe { bind.get_parameter_value(2) }.as_f64_or(f64::MIN);
                     let hi = unsafe { bind.get_parameter_value(3) }.as_f64_or(f64::MAX);
                     let expr = format!($agg, column);
                     metric_between_bind(bind, $rule_name, &table, &column, &expr, lo, hi)
-                })
+                }))
                 .scan(write_assertion).build()?;
             unsafe { let _ = con.register_table(tf); }
         }};
@@ -1475,24 +1497,24 @@ fn register(con: &Connection) -> Result<(), ExtensionError> {
     // expect_column_type(table, col, expected_type)
     let tf = TableFunctionBuilder::new("expect_column_type")
         .param(TypeId::Varchar).param(TypeId::Varchar).param(TypeId::Varchar)
-        .with_state::<AssertionState, _>(move |bind| {
+        .with_state::<AssertionState, _>(db.bind(move |bind| {
             let table = unsafe { bind.get_parameter_value(0) }.as_str().unwrap_or_default().to_string();
             let column = unsafe { bind.get_parameter_value(1) }.as_str().unwrap_or_default().to_string();
             let expected = unsafe { bind.get_parameter_value(2) }.as_str().unwrap_or_default().to_string();
             expect_column_type_bind(bind, &table, &column, &expected)
-        })
+        }))
         .scan(write_assertion).build()?;
     unsafe { let _ = con.register_table(tf); }
 
     // expect_table_column_count_between(table, lo, hi)
     let tf = TableFunctionBuilder::new("expect_table_column_count_between")
         .param(TypeId::Varchar).param(TypeId::BigInt).param(TypeId::BigInt)
-        .with_state::<AssertionState, _>(move |bind| {
+        .with_state::<AssertionState, _>(db.bind(move |bind| {
             let table = unsafe { bind.get_parameter_value(0) }.as_str().unwrap_or_default().to_string();
             let lo = unsafe { bind.get_parameter_value(1) }.as_i64_or(0);
             let hi = unsafe { bind.get_parameter_value(2) }.as_i64_or(i64::MAX);
             expect_table_column_count_between_bind(bind, &table, lo, hi)
-        })
+        }))
         .scan(write_assertion).build()?;
     unsafe { let _ = con.register_table(tf); }
 
@@ -1502,13 +1524,13 @@ fn register(con: &Connection) -> Result<(), ExtensionError> {
             let tf = TableFunctionBuilder::new($fn_name)
                 .param(TypeId::Varchar).param(TypeId::Varchar)
                 .param(TypeId::Double).param(TypeId::Double)
-                .with_state::<AssertionState, _>(move |bind| {
+                .with_state::<AssertionState, _>(db.bind(move |bind| {
                     let table = unsafe { bind.get_parameter_value(0) }.as_str().unwrap_or_default().to_string();
                     let column = unsafe { bind.get_parameter_value(1) }.as_str().unwrap_or_default().to_string();
                     let lo = unsafe { bind.get_parameter_value(2) }.as_f64_or(f64::MIN);
                     let hi = unsafe { bind.get_parameter_value(3) }.as_f64_or(f64::MAX);
                     ratio_between_bind(bind, $rule_name, &table, &column, $is_null, lo, hi)
-                })
+                }))
                 .scan(write_assertion).build()?;
             unsafe { let _ = con.register_table(tf); }
         }};
@@ -1520,26 +1542,26 @@ fn register(con: &Connection) -> Result<(), ExtensionError> {
     let tf = TableFunctionBuilder::new("expect_quantile_between")
         .param(TypeId::Varchar).param(TypeId::Varchar)
         .param(TypeId::Double).param(TypeId::Double).param(TypeId::Double)
-        .with_state::<AssertionState, _>(move |bind| {
+        .with_state::<AssertionState, _>(db.bind(move |bind| {
             let table = unsafe { bind.get_parameter_value(0) }.as_str().unwrap_or_default().to_string();
             let column = unsafe { bind.get_parameter_value(1) }.as_str().unwrap_or_default().to_string();
             let q = unsafe { bind.get_parameter_value(2) }.as_f64_or(0.5);
             let lo = unsafe { bind.get_parameter_value(3) }.as_f64_or(f64::MIN);
             let hi = unsafe { bind.get_parameter_value(4) }.as_f64_or(f64::MAX);
             quantile_between_bind(bind, &table, &column, q, lo, hi)
-        })
+        }))
         .scan(write_assertion).build()?;
     unsafe { let _ = con.register_table(tf); }
 
     // expect_columns_unique_together(table, col1, col2) — 2 columns
     let tf = TableFunctionBuilder::new("expect_columns_unique_together")
         .param(TypeId::Varchar).param(TypeId::Varchar).param(TypeId::Varchar)
-        .with_state::<AssertionState, _>(move |bind| {
+        .with_state::<AssertionState, _>(db.bind(move |bind| {
             let table = unsafe { bind.get_parameter_value(0) }.as_str().unwrap_or_default().to_string();
             let c1 = unsafe { bind.get_parameter_value(1) }.as_str().unwrap_or_default().to_string();
             let c2 = unsafe { bind.get_parameter_value(2) }.as_str().unwrap_or_default().to_string();
             columns_unique_together_bind(bind, &table, &[c1, c2])
-        })
+        }))
         .scan(write_assertion).build()?;
     unsafe { let _ = con.register_table(tf); }
 
@@ -1548,13 +1570,13 @@ fn register(con: &Connection) -> Result<(), ExtensionError> {
     let tf = TableFunctionBuilder::new("expect_column_length_between")
         .param(TypeId::Varchar).param(TypeId::Varchar)
         .param(TypeId::BigInt).param(TypeId::BigInt)
-        .with_state::<AssertionState, _>(move |bind| {
+        .with_state::<AssertionState, _>(db.bind(move |bind| {
             let table = unsafe { bind.get_parameter_value(0) }.as_str().unwrap_or_default().to_string();
             let column = unsafe { bind.get_parameter_value(1) }.as_str().unwrap_or_default().to_string();
             let lo = unsafe { bind.get_parameter_value(2) }.as_i64_or(0);
             let hi = unsafe { bind.get_parameter_value(3) }.as_i64_or(i64::MAX);
             column_length_between_bind(bind, &table, &column, lo, hi)
-        })
+        }))
         .scan(write_assertion).build()?;
     unsafe { let _ = con.register_table(tf); }
 
@@ -1562,24 +1584,24 @@ fn register(con: &Connection) -> Result<(), ExtensionError> {
     let tf = TableFunctionBuilder::new("expect_null_count_between")
         .param(TypeId::Varchar).param(TypeId::Varchar)
         .param(TypeId::BigInt).param(TypeId::BigInt)
-        .with_state::<AssertionState, _>(move |bind| {
+        .with_state::<AssertionState, _>(db.bind(move |bind| {
             let table = unsafe { bind.get_parameter_value(0) }.as_str().unwrap_or_default().to_string();
             let column = unsafe { bind.get_parameter_value(1) }.as_str().unwrap_or_default().to_string();
             let lo = unsafe { bind.get_parameter_value(2) }.as_i64_or(0);
             let hi = unsafe { bind.get_parameter_value(3) }.as_i64_or(i64::MAX);
             null_count_between_bind(bind, &table, &column, lo, hi)
-        })
+        }))
         .scan(write_assertion).build()?;
     unsafe { let _ = con.register_table(tf); }
 
     // expect_row_count_to_equal(table, n)
     let tf = TableFunctionBuilder::new("expect_row_count_to_equal")
         .param(TypeId::Varchar).param(TypeId::BigInt)
-        .with_state::<AssertionState, _>(move |bind| {
+        .with_state::<AssertionState, _>(db.bind(move |bind| {
             let table = unsafe { bind.get_parameter_value(0) }.as_str().unwrap_or_default().to_string();
             let expected = unsafe { bind.get_parameter_value(1) }.as_i64_or(-1);
             row_count_to_equal_bind(bind, &table, expected)
-        })
+        }))
         .scan(write_assertion).build()?;
     unsafe { let _ = con.register_table(tf); }
 
@@ -1587,48 +1609,48 @@ fn register(con: &Connection) -> Result<(), ExtensionError> {
     // expect_not_in_set(table, col, 'a,b,c')
     let tf = TableFunctionBuilder::new("expect_not_in_set")
         .param(TypeId::Varchar).param(TypeId::Varchar).param(TypeId::Varchar)
-        .with_state::<AssertionState, _>(move |bind| {
+        .with_state::<AssertionState, _>(db.bind(move |bind| {
             let table = unsafe { bind.get_parameter_value(0) }.as_str().unwrap_or_default().to_string();
             let column = unsafe { bind.get_parameter_value(1) }.as_str().unwrap_or_default().to_string();
             let values = unsafe { bind.get_parameter_value(2) }.as_str().unwrap_or_default().to_string();
             not_in_set_bind(bind, &table, &column, &values)
-        })
+        }))
         .scan(write_assertion).build()?;
     unsafe { let _ = con.register_table(tf); }
 
     // expect_not_match_regex(table, col, pattern)
     let tf = TableFunctionBuilder::new("expect_not_match_regex")
         .param(TypeId::Varchar).param(TypeId::Varchar).param(TypeId::Varchar)
-        .with_state::<AssertionState, _>(move |bind| {
+        .with_state::<AssertionState, _>(db.bind(move |bind| {
             let table = unsafe { bind.get_parameter_value(0) }.as_str().unwrap_or_default().to_string();
             let column = unsafe { bind.get_parameter_value(1) }.as_str().unwrap_or_default().to_string();
             let pattern = unsafe { bind.get_parameter_value(2) }.as_str().unwrap_or_default().to_string();
             not_match_regex_bind(bind, &table, &column, &pattern)
-        })
+        }))
         .scan(write_assertion).build()?;
     unsafe { let _ = con.register_table(tf); }
 
     // expect_match_date_format(table, col, format)
     let tf = TableFunctionBuilder::new("expect_match_date_format")
         .param(TypeId::Varchar).param(TypeId::Varchar).param(TypeId::Varchar)
-        .with_state::<AssertionState, _>(move |bind| {
+        .with_state::<AssertionState, _>(db.bind(move |bind| {
             let table = unsafe { bind.get_parameter_value(0) }.as_str().unwrap_or_default().to_string();
             let column = unsafe { bind.get_parameter_value(1) }.as_str().unwrap_or_default().to_string();
             let format = unsafe { bind.get_parameter_value(2) }.as_str().unwrap_or_default().to_string();
             match_date_format_bind(bind, &table, &column, &format)
-        })
+        }))
         .scan(write_assertion).build()?;
     unsafe { let _ = con.register_table(tf); }
 
     // expect_sorted(table, col, 'asc'|'desc')
     let tf = TableFunctionBuilder::new("expect_sorted")
         .param(TypeId::Varchar).param(TypeId::Varchar).param(TypeId::Varchar)
-        .with_state::<AssertionState, _>(move |bind| {
+        .with_state::<AssertionState, _>(db.bind(move |bind| {
             let table = unsafe { bind.get_parameter_value(0) }.as_str().unwrap_or_default().to_string();
             let column = unsafe { bind.get_parameter_value(1) }.as_str().unwrap_or_default().to_string();
             let direction = unsafe { bind.get_parameter_value(2) }.as_str().unwrap_or_default().to_string();
             sorted_bind(bind, &table, &column, &direction)
-        })
+        }))
         .scan(write_assertion).build()?;
     unsafe { let _ = con.register_table(tf); }
 
@@ -1636,81 +1658,88 @@ fn register(con: &Connection) -> Result<(), ExtensionError> {
     let tf = TableFunctionBuilder::new("expect_median_between")
         .param(TypeId::Varchar).param(TypeId::Varchar)
         .param(TypeId::Double).param(TypeId::Double)
-        .with_state::<AssertionState, _>(move |bind| {
+        .with_state::<AssertionState, _>(db.bind(move |bind| {
             let table = unsafe { bind.get_parameter_value(0) }.as_str().unwrap_or_default().to_string();
             let column = unsafe { bind.get_parameter_value(1) }.as_str().unwrap_or_default().to_string();
             let lo = unsafe { bind.get_parameter_value(2) }.as_f64_or(f64::MIN);
             let hi = unsafe { bind.get_parameter_value(3) }.as_f64_or(f64::MAX);
             median_between_bind(bind, &table, &column, lo, hi)
-        })
+        }))
         .scan(write_assertion).build()?;
     unsafe { let _ = con.register_table(tf); }
 
     // profile_table(table)
     let tf = TableFunctionBuilder::new("profile_table")
         .param(TypeId::Varchar)
-        .with_state::<ProfileState, _>(move |bind| {
+        .with_state::<ProfileState, _>(db.bind(move |bind| {
             let table = unsafe { bind.get_parameter_value(0) }.as_str().unwrap_or_default().to_string();
             profile_table_bind(bind, &table)
-        })
+        }))
         .scan(profile_scan).build()?;
     unsafe { let _ = con.register_table(tf); }
 
     // dq_suggest(table) → candidate rules from profile signals
     let tf = TableFunctionBuilder::new("dq_suggest")
         .param(TypeId::Varchar)
-        .with_state::<SuggestState, _>(move |bind| {
+        .with_state::<SuggestState, _>(db.bind(move |bind| {
             let table = unsafe { bind.get_parameter_value(0) }.as_str().unwrap_or_default().to_string();
             suggest_bind(bind, &table)
-        })
+        }))
         .scan(suggest_scan).build()?;
     unsafe { let _ = con.register_table(tf); }
 
     // validate_expectations(table, json)
     let tf = TableFunctionBuilder::new("validate_expectations")
         .param(TypeId::Varchar).param(TypeId::Varchar)
-        .with_state::<AssertionState, _>(move |bind| {
+        .with_state::<AssertionState, _>(db.bind(move |bind| {
             let table = unsafe { bind.get_parameter_value(0) }.as_str().unwrap_or_default().to_string();
             let rules = unsafe { bind.get_parameter_value(1) }.as_str().unwrap_or_default().to_string();
             validate_expectations_bind(bind, &table, &rules)
-        })
+        }))
         .scan(write_assertion).build()?;
     unsafe { let _ = con.register_table(tf); }
 
     // dq_run(name, table, json) → scalar
     unsafe {
+        ScalarFunctionBuilder::new("dq_disconnect")
+            .returns(TypeId::Boolean)
+            .volatile()
+            .extra_info(db.scalar_data(), Some(engine::destroy_engine))
+            .function(disconnect_fn).register(raw_con)?;
         ScalarFunctionBuilder::new("dq_run")
             .param(TypeId::Varchar).param(TypeId::Varchar).param(TypeId::Varchar)
             .returns(TypeId::Varchar)
+            .volatile()
+            .extra_info(db.scalar_data(), Some(engine::destroy_engine))
             .function(dq_run_fn).register(raw_con)?;
     }
 
     // dq_reports() → table
     let tf = TableFunctionBuilder::new("dq_reports")
-        .with_state::<ReportsState, _>(|bind| dq_reports_bind(bind))
+        .with_state::<ReportsState, _>(db.bind(dq_reports_bind))
         .scan(reports_scan).build()?;
     unsafe { let _ = con.register_table(tf); }
 
     // dq_dashboard(table, json) → table
     let tf = TableFunctionBuilder::new("dq_dashboard")
         .param(TypeId::Varchar).param(TypeId::Varchar)
-        .with_state::<DashboardState, _>(move |bind| {
+        .with_state::<DashboardState, _>(db.bind(move |bind| {
             let table = unsafe { bind.get_parameter_value(0) }.as_str().unwrap_or_default().to_string();
             let rules = unsafe { bind.get_parameter_value(1) }.as_str().unwrap_or_default().to_string();
             dq_dashboard_bind(bind, &table, &rules)
-        })
+        }))
         .scan(write_dashboard).build()?;
     unsafe { let _ = con.register_table(tf); }
 
     // dq_federated(sources_json, table, json) → table
     let tf = TableFunctionBuilder::new("dq_federated")
         .param(TypeId::Varchar).param(TypeId::Varchar).param(TypeId::Varchar)
-        .with_state::<FederatedState, _>(move |bind| {
+        .with_state::<FederatedState, _>(db.bind(move |bind| {
             let sources = unsafe { bind.get_parameter_value(0) }.as_str().unwrap_or_default().to_string();
             let table = unsafe { bind.get_parameter_value(1) }.as_str().unwrap_or_default().to_string();
             let rules = unsafe { bind.get_parameter_value(2) }.as_str().unwrap_or_default().to_string();
             dq_federated_bind(bind, &sources, &table, &rules)
-        })
+        }))
         .scan(write_federated).build()?;
     unsafe { let _ = con.register_table(tf); }
 

@@ -211,42 +211,113 @@ pub(crate) fn count_rows(table: &str, cond: Option<&str>) -> (i64, i64, String) 
     }
 }
 
-/// Run a full JSON rule set against a table; returns one result per rule.
+// Preserve repeated top-level rules (e.g. not-null on two columns) instead
+// of silently keeping only the last entry in a JSON object.
+struct Rules(Vec<(String, Value)>);
+impl<'de> serde::Deserialize<'de> for Rules {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Entries;
+        impl<'de> serde::de::Visitor<'de> for Entries {
+            type Value = Rules;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a JSON object of rules")
+            }
+            fn visit_map<M: serde::de::MapAccess<'de>>(self, mut map: M) -> Result<Rules, M::Error> {
+                let mut rows = Vec::new();
+                while let Some(entry) = map.next_entry()? {
+                    rows.push(entry);
+                }
+                Ok(Rules(rows))
+            }
+        }
+        d.deserialize_map(Entries)
+    }
+}
+
+fn invalid(table: &str, rule: &str, error: String) -> AssertionResult {
+    AssertionResult {
+        rule: rule.into(), table: table.into(), column: String::new(),
+        passed: false, row_count: 0, failed_count: 0, execution_error: true, error,
+    }
+}
+
+fn check_params(rule: &str, p: &Value) -> Result<(), String> {
+    let args = p.as_object().ok_or("expected a parameter object")?;
+    let fields = match rule {
+        "expect_table_row_count_between" | "expect_table_column_count_between" => "min max",
+        "expect_table_row_count_to_equal" => "value",
+        "expect_custom_sql" => "sql",
+        "expect_columns_unique_together" => "columns",
+        "expect_column_value_lengths_to_be_between" => "column min_length max_length",
+        "expect_column_quantile_to_be_between" => "column min max quantile",
+        "expect_column_values_to_be_sorted" => "column descending",
+        "expect_column_to_be_of_type" => "column type",
+        "expect_column_values_to_exist_in_table" | "expect_column_relationship" => "column to_table to_column",
+        "expect_column_values_to_match_strftime_format" => "column strftime_format",
+        "expect_column_values_to_be_in_set" | "expect_column_values_to_be_in" => "column values",
+        "expect_column_values_to_not_be_in_set" => "column value_set",
+        "expect_column_values_not_null" | "expect_column_values_unique" => "column",
+        _ if rule.ends_with("match_regex") => "column pattern",
+        _ if rule.ends_with("_between") || rule.ends_with("_in_range") => "column min max",
+        _ => return Ok(()), // reported by the unsupported-rule branch
+    };
+    for key in args.keys() {
+        if !fields.split_whitespace().any(|k| k == key) {
+            return Err(format!("unexpected parameter {key}"));
+        }
+    }
+    for key in fields.split_whitespace() {
+        let value = &p[key];
+        let valid = match key {
+            "descending" => !args.contains_key(key) || value.is_boolean(),
+            "quantile" => !args.contains_key(key) || value.as_f64().is_some_and(|v| (0.0..=1.0).contains(&v)),
+            "min" | "max" | "min_length" | "max_length" if !args.contains_key(key) => true,
+            "min" | "max" if !rule.starts_with("expect_table_") && rule != "expect_column_null_count_to_be_between" => value.is_number(),
+            "min" | "max" | "min_length" | "max_length" | "value" => value.as_i64().is_some_and(|n| n >= 0),
+            "columns" | "values" | "value_set" => value.as_array().is_some_and(|a| {
+                !a.is_empty() && a.iter().all(|v| v.as_str().is_some_and(|s| key != "columns" || !s.trim().is_empty()))
+            }),
+            "pattern" => value.is_string(),
+            _ => value.as_str().is_some_and(|s| !s.trim().is_empty()),
+        };
+        if !valid {
+            return Err(format!("invalid or missing parameter {key}"));
+        }
+    }
+    for (lo, hi) in [("min", "max"), ("min_length", "max_length")] {
+        let reversed = match (p[lo].as_u64(), p[hi].as_u64()) {
+            (Some(a), Some(b)) => a > b,
+            _ => p[lo].as_f64().zip(p[hi].as_f64()).is_some_and(|(a,b)| a > b),
+        };
+        if reversed { return Err(format!("{lo} exceeds {hi}")); }
+    }
+    Ok(())
+}
+
+#[test]
+fn invalid_parameters_do_not_fall_back_to_defaults() {
+    let rule = "expect_table_row_count_between";
+    for input in ["{}", "[]", "{", r#"{"expect_table_row_count_between":{"min":"9"}}"#] {
+        let rows = run_rules("t", input);
+        assert_eq!(summarize(&rows), (0, 0, 1));
+    }
+    assert!(check_params(rule, &serde_json::json!({"min":0})).is_ok());
+    assert!(check_params(rule, &serde_json::json!({"min":5,"max":4})).is_err());
+    assert!(check_params(rule, &serde_json::json!({"mim":5})).is_err());
+}
+
 pub fn run_rules(table: &str, rules_json: &str) -> Vec<AssertionResult> {
-    let parsed: Value = match serde_json::from_str(rules_json) {
-        Ok(v) => v,
-        Err(e) => {
-            return vec![AssertionResult {
-                rule: "json_parse_error".into(),
-                table: table.into(),
-                column: String::new(),
-                passed: false,
-                row_count: 0,
-                failed_count: 0,
-                execution_error: true,
-                error: format!("invalid rules JSON: {}", e),
-            }];
-        }
+    let obj = match serde_json::from_str::<Rules>(rules_json) {
+        Ok(Rules(rows)) if !rows.is_empty() => rows,
+        Ok(_) => return vec![invalid(table, "json_shape_error", "empty rules object".into())],
+        Err(e) => return vec![invalid(table, "json_parse_error", e.to_string())],
     };
-
-    let obj = match parsed.as_object() {
-        Some(o) => o,
-        None => {
-            return vec![AssertionResult {
-                rule: "json_shape_error".into(),
-                table: table.into(),
-                column: String::new(),
-                passed: false,
-                row_count: 0,
-                failed_count: 0,
-                execution_error: true,
-                error: "rules must be a JSON object".into(),
-            }];
-        }
-    };
-
     let mut results = Vec::new();
-    for (rule, params) in obj {
+    for (rule, params) in &obj {
+        if let Err(error) = check_params(rule, params) {
+            results.push(invalid(table, rule, error));
+            continue;
+        }
         let r = match rule.as_str() {
             "expect_table_row_count_between" => {
                 let min = params.get("min").and_then(|v| v.as_i64()).unwrap_or(0);

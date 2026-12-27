@@ -37,11 +37,12 @@ jobs:
         run: |
           set -euo pipefail
           python3 -m venv .dq-cli
-          .dq-cli/bin/python -m pip install duckdb-cli==1.5.6
+          .dq-cli/bin/python -m pip install duckdb-cli==1.5.6 duckdb==1.5.6
           python3 extension-ci-tools/scripts/append_extension_metadata.py \
             -l target/release/libdq.so -o dq.duckdb_extension -n dq \
             -dv v1.5.6 -p linux_amd64 -ev v0.1.0
-          for file in test/assertion_counts.sql test/assertion_edges.sql; do
+          for file in test/assertion_counts.sql test/assertion_edges.sql test/assertion_inputs.sql; do
             .dq-cli/bin/duckdb -unsigned -bail -list -noheader \
               -cmd "LOAD './dq.duckdb_extension'" -f "$file"
           done
+          timeout 60 .dq-cli/bin/python test/isolation.py ./dq.duckdb_extension

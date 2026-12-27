@@ -40,7 +40,7 @@ Data quality assertion framework for DuckDB — SQL-native `expect_*` rules, pro
 | `dq_reports()` | table | Persisted run history (name, table, summary, passed, run_at) |
 | `dq_dashboard(table, json_rules)` | table | dash-compatible dashboard JSON + checks/passed/failed/pass_rate |
 | `dq_federated(sources_json, table, json_rules)` | table | Cross-DB quality baseline via duckdb_universal (per-source results) |
-| `dq_suggest(table)` | table | Profile-driven candidate rules (rule, column, severity, reason, params) — recall-first: surfaces checks worth running instead of waiting for you to invent them; suggestions feed straight into `validate_expectations` |
+| `dq_suggest(table)` | table | Profile-driven candidate rules (rule, column, severity, reason, params) — recall-first: surfaces checks worth running instead of waiting for you to invent them; fill in suggested value lists before running `validate_expectations` |
 
 ## Quick start
 
@@ -92,10 +92,20 @@ SELECT * FROM dq_suggest('sales');
 - **Assertions compile to SQL** — `expect_in_range('t','c',0,100)` becomes
   `SELECT COUNT(*) FROM t WHERE c IS NULL OR c < 0 OR c > 100`. DuckDB counts,
   Rust does zero per-row work.
-- **Persistent secondary connection** — DuckDB forbids querying the main
-  connection from function callbacks; `engine.rs` keeps ONE connection created
-  in the init callback (early connect, required on macOS ARM64) and reuses it
-  for every assertion query.
+- **Database isolation** — each registration opens a secondary connection for
+  that database. Callbacks share committed data in that database. They cannot
+  see caller-local temporary tables, session settings or uncommitted changes.
+  Use qualified names and trusted SQL inputs. Parameter validation does not
+  sandbox SQL expressions or identifiers.
+- **Shutdown** — in a long-lived host, stop all DQ work, then run
+  `SELECT dq_disconnect()` before closing the last database connection.
+  A true result releases the secondary connection for every user of that
+  database. Retry a false result after pending work finishes. This is terminal
+  for that registration. Reopen the database to use DQ again. Skipping this
+  step can retain database files and locks until process exit.
+- **Rule inputs** — pass a nonempty JSON object. Invalid parameters count as
+  errors. DQ evaluates repeated top-level rule names in the supplied text.
+  Some JSON serializers discard duplicate keys before DQ receives the input.
 - **Result is a first-class table** — assertions can be `WHERE NOT passed`'d,
   joined, aggregated, or fed into dashboards/CI.
 - **Rule JSON = data contract seed** — a `validate_expectations` rule set is a

@@ -1,68 +1,95 @@
-//! Persistent secondary connection for executing SQL from extension callbacks.
-//!
-//! DuckDB forbids querying the main connection from within scalar/table
-//! function callbacks. We keep ONE persistent connection created in the
-//! init callback (early connect — required on macOS ARM64) and reuse it
-//! for every assertion query. Never disconnect.
-
+//! Each registration owns a separate secondary connection. DuckDB callbacks
+//! cannot issue queries on the connection that is executing the statement.
 use libduckdb_sys::*;
+use quack_rs::{connection::Connection, prelude::ExtensionError, table::BindInfo};
+use std::cell::RefCell;
 use std::error::Error;
-use std::ffi::CStr;
-use std::ffi::CString;
+use std::ffi::{c_void, CStr, CString};
 use std::mem;
-use std::os::raw::c_void;
 use std::ptr;
-use std::sync::atomic::{AtomicPtr, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
-use quack_rs::connection::Connection;
+struct Handle(duckdb_connection);
+// SAFETY: a handle can move between threads but is only used under its mutex.
+unsafe impl Send for Handle {}
 
-/// duckdb_database is `*mut _duckdb_database` — not Sync.
-/// Store as AtomicPtr<c_void> with acquire/release ordering.
-pub static DB_STORE: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
-
-/// Wrapper to make duckdb_connection Send + Sync.
-/// SAFETY: the connection is used exclusively through a Mutex.
-pub struct ConnHandle(pub duckdb_connection);
-unsafe impl Send for ConnHandle {}
-unsafe impl Sync for ConnHandle {}
-
-static CONN: Mutex<Option<ConnHandle>> = Mutex::new(None);
-
-/// Connect immediately in the init callback (critical on macOS ARM64 where
-/// the database handle becomes invalid after the init closure returns).
-pub fn init_early(con: &Connection) {
-    let db = con.as_raw_database();
-    DB_STORE.store(db as *mut c_void, Ordering::Release);
-    unsafe {
-        let mut early_con: duckdb_connection = ptr::null_mut();
-        if duckdb_connect(db, &mut early_con) == DuckDBSuccess {
-            let mut guard = CONN.lock().unwrap();
-            *guard = Some(ConnHandle(early_con));
-        }
+impl Drop for Handle {
+    fn drop(&mut self) {
+        unsafe { duckdb_disconnect(&mut self.0) };
     }
 }
 
-/// Run a query with the persistent connection; closure receives `&mut duckdb_connection`.
+#[derive(Clone)]
+pub(crate) struct Engine(Arc<Mutex<Option<Handle>>>);
+
+// Only the synchronous callback can see its own engine. Never fall back to
+// another database, including on a worker thread or after an error.
+thread_local! {
+    static CURRENT: RefCell<Option<Engine>> = const { RefCell::new(None) };
+}
+
+struct Reset;
+impl Drop for Reset {
+    fn drop(&mut self) {
+        CURRENT.with(|slot| slot.take());
+    }
+}
+
+impl Engine {
+    pub fn connect(con: &Connection) -> Result<Self, ExtensionError> {
+        // The database pointer is only valid inside extension initialization.
+        let mut raw = ptr::null_mut();
+        if unsafe { duckdb_connect(con.as_raw_database(), &mut raw) } != DuckDBSuccess {
+            return Err(ExtensionError::new("cannot open DQ secondary connection"));
+        }
+        Ok(Self(Arc::new(Mutex::new(Some(Handle(raw))))))
+    }
+
+    pub fn scope<T>(&self, f: impl FnOnce() -> T) -> Result<T, ExtensionError> {
+        CURRENT.with(|slot| {
+            if slot.borrow().is_some() {
+                return Err(ExtensionError::new("nested DQ calls are unsupported"));
+            }
+            slot.replace(Some(self.clone()));
+            let _reset = Reset;
+            Ok(f())
+        })
+    }
+
+    pub fn bind<S>(&self, f: impl Fn(&BindInfo) -> Result<S, ExtensionError> + Send + Sync + 'static)
+        -> impl Fn(&BindInfo) -> Result<S, ExtensionError> + Send + Sync + 'static
+    {
+        let engine = self.clone();
+        move |info| engine.scope(|| f(info))?
+    }
+
+    // The catalog owns our callbacks and the connection retains the database.
+    // Break that cycle before the host closes its last connection.
+    pub fn disconnect(&self) -> bool {
+        let Ok(mut guard) = self.0.try_lock() else { return false };
+        let handle = guard.take();
+        drop(guard);
+        drop(handle);
+        true
+    }
+
+    pub fn scalar_data(&self) -> *mut c_void {
+        Box::into_raw(Box::new(self.clone())).cast()
+    }
+}
+
+// SAFETY: registered exactly once for each Box allocated by scalar_data.
+pub(crate) unsafe extern "C" fn destroy_engine(data: *mut c_void) {
+    unsafe { drop(Box::from_raw(data.cast::<Engine>())) };
+}
+
 fn with_conn<T>(
     f: impl FnOnce(&mut duckdb_connection) -> Result<T, Box<dyn Error>>,
 ) -> Result<T, Box<dyn Error>> {
-    let mut guard = CONN.lock().unwrap();
-    unsafe {
-        if guard.is_none() {
-            let db = DB_STORE.load(Ordering::Acquire) as duckdb_database;
-            if db.is_null() {
-                return Err("db handle not set — extension init incomplete".into());
-            }
-            let mut con: duckdb_connection = ptr::null_mut();
-            if duckdb_connect(db, &mut con) != DuckDBSuccess {
-                return Err("duckdb_connect failed".into());
-            }
-            *guard = Some(ConnHandle(con));
-        }
-        let con = &mut guard.as_mut().unwrap().0;
-        f(con)
-    }
+    let engine = CURRENT.with(|slot| slot.borrow().clone()).ok_or("missing DQ context")?;
+    let mut guard = engine.0.lock().map_err(|_| "DQ connection unavailable")?;
+    let handle = guard.as_mut().ok_or("DQ connection has been disconnected")?;
+    f(&mut handle.0)
 }
 
 /// Run a query and return all rows as Vec<Vec<String>> (NULL → empty string).
@@ -95,6 +122,7 @@ pub fn run_query_rows(sql: &str) -> Result<Vec<Vec<String>>, Box<dyn Error>> {
                         row.push(String::new());
                     } else {
                         row.push(CStr::from_ptr(p).to_string_lossy().into_owned());
+                        duckdb_free(p.cast());
                     }
                 }
             }
@@ -123,6 +151,3 @@ pub fn run_exec(sql: &str) -> Result<(), Box<dyn Error>> {
         Ok(())
     })
 }
-
-// Re-export duckdb_sys members used by lib.rs
-pub use libduckdb_sys::{duckdb_connection, duckdb_database};
