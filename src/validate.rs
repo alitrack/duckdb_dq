@@ -22,7 +22,83 @@ pub struct AssertionResult {
     pub passed: bool,
     pub row_count: i64,
     pub failed_count: i64,
+    // The public error text also carries ordinary failure diagnostics.
+    pub execution_error: bool,
     pub error: String,
+}
+
+pub(crate) fn summarize(results: &[AssertionResult]) -> (i64, i64, i64) {
+    let (mut passed, mut failed, mut errors) = (0, 0, 0);
+    for result in results {
+        if result.execution_error {
+            errors += 1;
+        } else if result.passed {
+            passed += 1;
+        } else {
+            failed += 1;
+        }
+    }
+    (passed, failed, errors)
+}
+
+#[test]
+fn failure_messages_are_not_execution_errors() {
+    let result = |passed, execution_error, message: &str| AssertionResult {
+        rule: String::new(),
+        table: String::new(),
+        column: String::new(),
+        passed,
+        row_count: 0,
+        failed_count: 0,
+        execution_error,
+        error: message.into(),
+    };
+    assert_eq!(summarize(&[
+        result(true, false, ""),
+        result(false, false, ""),
+        result(false, false, "null count below minimum"),
+        result(false, true, "missing column"),
+    ]), (1, 2, 1));
+}
+
+pub(crate) fn relationship_condition(col: &str, to_table: &str, to_col: &str) -> String {
+    // A NULL in the reference set would turn every missing match into UNKNOWN.
+    format!("{col} IS NOT NULL AND {col} NOT IN (SELECT {to_col} FROM {to_table} WHERE {to_col} IS NOT NULL)")
+}
+
+pub(crate) fn length_result(
+    rule: &str, table: &str, col: &str, lo: i64, hi: i64, show_checked: bool,
+) -> AssertionResult {
+    let sql = format!(
+        "SELECT count(*), count(n), min(n), max(n), count(*) FILTER (n < {lo} OR n > {hi}) \
+         FROM (SELECT length({col}) AS n FROM {table}) AS lengths"
+    );
+    let counts = run_query_rows(&sql).map_err(|e| e.to_string()).and_then(|rows| {
+        let [row] = rows.as_slice() else { return Err("expected one length summary".into()) };
+        let [total, checked, min, max, failed] = row.as_slice() else {
+            return Err("expected five length metrics".into());
+        };
+        let parse = |s: &str| s.parse::<i64>().map_err(|e| e.to_string());
+        Ok((parse(total)?, parse(checked)?, min.clone(), max.clone(), parse(failed)?))
+    });
+    let (row_count, failed_count, execution_error, error) = match counts {
+        Err(e) => (0, 0, true, e),
+        Ok((total, checked, min, max, failed)) => {
+            let mut message = String::new();
+            if failed > 0 {
+                message = format!("length range [{min}, {max}] not within [{lo}, {hi}]");
+                if show_checked {
+                    message.push_str(&format!(" (checked {checked} rows)"));
+                }
+            }
+            (total, failed, false, message)
+        }
+    };
+    AssertionResult {
+        rule: rule.into(), table: table.into(), column: col.into(),
+        passed: !execution_error && failed_count == 0,
+        row_count, failed_count, execution_error, error,
+    }
 }
 
 pub(crate) fn count_rows(table: &str, cond: Option<&str>) -> (i64, i64, String) {
@@ -63,6 +139,7 @@ pub fn run_rules(table: &str, rules_json: &str) -> Vec<AssertionResult> {
                 passed: false,
                 row_count: 0,
                 failed_count: 0,
+                execution_error: true,
                 error: format!("invalid rules JSON: {}", e),
             }];
         }
@@ -78,6 +155,7 @@ pub fn run_rules(table: &str, rules_json: &str) -> Vec<AssertionResult> {
                 passed: false,
                 row_count: 0,
                 failed_count: 0,
+                execution_error: true,
                 error: "rules must be a JSON object".into(),
             }];
         }
@@ -97,6 +175,7 @@ pub fn run_rules(table: &str, rules_json: &str) -> Vec<AssertionResult> {
                     passed: err.is_empty() && total >= min && total <= max,
                     row_count: total,
                     failed_count: if err.is_empty() && (total < min || total > max) { 1 } else { 0 },
+                    execution_error: !err.is_empty(),
                     error: err,
                 }
             }
@@ -110,6 +189,7 @@ pub fn run_rules(table: &str, rules_json: &str) -> Vec<AssertionResult> {
                     passed: err.is_empty() && matched == 0,
                     row_count: total,
                     failed_count: matched,
+                    execution_error: !err.is_empty(),
                     error: err,
                 }
             }
@@ -140,6 +220,7 @@ pub fn run_rules(table: &str, rules_json: &str) -> Vec<AssertionResult> {
                     passed: err.is_empty() && dupes == 0,
                     row_count: total,
                     failed_count: dupes,
+                    execution_error: !err.is_empty(),
                     error: err,
                 }
             }
@@ -156,6 +237,7 @@ pub fn run_rules(table: &str, rules_json: &str) -> Vec<AssertionResult> {
                     passed: err.is_empty() && matched == 0,
                     row_count: total,
                     failed_count: matched,
+                    execution_error: !err.is_empty(),
                     error: err,
                 }
             }
@@ -173,6 +255,7 @@ pub fn run_rules(table: &str, rules_json: &str) -> Vec<AssertionResult> {
                     passed: err.is_empty() && matched == 0,
                     row_count: total,
                     failed_count: matched,
+                    execution_error: !err.is_empty(),
                     error: err,
                 }
             }
@@ -190,6 +273,7 @@ pub fn run_rules(table: &str, rules_json: &str) -> Vec<AssertionResult> {
                     passed: err.is_empty() && matched == 0,
                     row_count: total,
                     failed_count: matched,
+                    execution_error: !err.is_empty(),
                     error: err,
                 }
             }
@@ -209,6 +293,7 @@ pub fn run_rules(table: &str, rules_json: &str) -> Vec<AssertionResult> {
                         passed: false,
                         row_count: 0,
                         failed_count: 0,
+                        execution_error: true,
                         error: "values list is empty".into(),
                     }
                 } else {
@@ -222,6 +307,7 @@ pub fn run_rules(table: &str, rules_json: &str) -> Vec<AssertionResult> {
                         passed: err.is_empty() && matched == 0,
                         row_count: total,
                         failed_count: matched,
+                        execution_error: !err.is_empty(),
                         error: err,
                     }
                 }
@@ -241,6 +327,7 @@ pub fn run_rules(table: &str, rules_json: &str) -> Vec<AssertionResult> {
                     passed: err.is_empty() && matched == 0,
                     row_count: total,
                     failed_count: matched,
+                    execution_error: !err.is_empty(),
                     error: err,
                 }
             }
@@ -249,10 +336,7 @@ pub fn run_rules(table: &str, rules_json: &str) -> Vec<AssertionResult> {
                 let col = params.get("column").and_then(|v| v.as_str()).unwrap_or_default();
                 let to_table = params.get("to_table").and_then(|v| v.as_str()).unwrap_or_default();
                 let to_col = params.get("to_column").and_then(|v| v.as_str()).unwrap_or_default();
-                let cond = format!(
-                    "{} IS NOT NULL AND {} NOT IN (SELECT {} FROM {})",
-                    col, col, to_col, to_table
-                );
+                let cond = relationship_condition(col, to_table, to_col);
                 let (total, matched, err) = count_rows(table, Some(&cond));
                 AssertionResult {
                     rule: rule.clone(),
@@ -261,6 +345,7 @@ pub fn run_rules(table: &str, rules_json: &str) -> Vec<AssertionResult> {
                     passed: err.is_empty() && matched == 0,
                     row_count: total,
                     failed_count: matched,
+                    execution_error: !err.is_empty(),
                     error: err,
                 }
             }
@@ -274,6 +359,7 @@ pub fn run_rules(table: &str, rules_json: &str) -> Vec<AssertionResult> {
                     passed: err.is_empty() && matched == 0,
                     row_count: total,
                     failed_count: matched,
+                    execution_error: !err.is_empty(),
                     error: err,
                 }
             }
@@ -299,6 +385,7 @@ pub fn run_rules(table: &str, rules_json: &str) -> Vec<AssertionResult> {
                     passed: err.is_empty() && ncols >= min && ncols <= max,
                     row_count: ncols,
                     failed_count: if err.is_empty() && (ncols < min || ncols > max) { 1 } else { 0 },
+                    execution_error: !err.is_empty(),
                     error: err,
                 }
             }
@@ -337,6 +424,7 @@ pub fn run_rules(table: &str, rules_json: &str) -> Vec<AssertionResult> {
                     passed,
                     row_count: total,
                     failed_count: if err.is_empty() && !passed { 1 } else { 0 },
+                    execution_error: !err.is_empty(),
                     error: err,
                 }
             }
@@ -362,6 +450,7 @@ pub fn run_rules(table: &str, rules_json: &str) -> Vec<AssertionResult> {
                     passed,
                     row_count: 0,
                     failed_count: if err.is_empty() && !passed { 1 } else { 0 },
+                    execution_error: !err.is_empty(),
                     error: if err.is_empty() && !passed {
                         format!("actual type {} != expected {}", actual, expected)
                     } else {
@@ -398,6 +487,7 @@ pub fn run_rules(table: &str, rules_json: &str) -> Vec<AssertionResult> {
                     passed,
                     row_count: total,
                     failed_count: if err.is_empty() && !passed { 1 } else { 0 },
+                    execution_error: !err.is_empty(),
                     error: err,
                 }
             }
@@ -427,6 +517,7 @@ pub fn run_rules(table: &str, rules_json: &str) -> Vec<AssertionResult> {
                     passed,
                     row_count: total,
                     failed_count: if err.is_empty() && !passed { 1 } else { 0 },
+                    execution_error: !err.is_empty(),
                     error: err,
                 }
             }
@@ -444,6 +535,7 @@ pub fn run_rules(table: &str, rules_json: &str) -> Vec<AssertionResult> {
                         passed: false,
                         row_count: 0,
                         failed_count: 0,
+                        execution_error: true,
                         error: "columns list must have at least 2 entries".into(),
                     }
                 } else {
@@ -468,6 +560,7 @@ pub fn run_rules(table: &str, rules_json: &str) -> Vec<AssertionResult> {
                         passed: err.is_empty() && dupes == 0,
                         row_count: total,
                         failed_count: if err.is_empty() { dupes } else { 0 },
+                        execution_error: !err.is_empty(),
                         error: err,
                     }
                 }
@@ -476,34 +569,7 @@ pub fn run_rules(table: &str, rules_json: &str) -> Vec<AssertionResult> {
                 let col = params.get("column").and_then(|v| v.as_str()).unwrap_or_default();
                 let lo = params.get("min_length").and_then(|v| v.as_i64()).unwrap_or(0);
                 let hi = params.get("max_length").and_then(|v| v.as_i64()).unwrap_or(i64::MAX);
-                let sql = format!(
-                    "SELECT COUNT(*), COUNT({}), MIN(LENGTH({})), MAX(LENGTH({})) FROM {}",
-                    col, col, col, table
-                );
-                let (total, min_len, max_len, err) = match run_query_rows(&sql) {
-                    Ok(rows) if !rows.is_empty() && rows[0].len() >= 4 => {
-                        let total = rows[0][0].parse::<i64>().unwrap_or(-1);
-                        let min_len = rows[0][2].parse::<i64>().unwrap_or(i64::MAX);
-                        let max_len = rows[0][3].parse::<i64>().unwrap_or(i64::MIN);
-                        (total, min_len, max_len, String::new())
-                    }
-                    Ok(_) => (0, i64::MAX, i64::MIN, "no rows returned".into()),
-                    Err(e) => (0, i64::MAX, i64::MIN, e.to_string()),
-                };
-                let passed = err.is_empty() && min_len >= lo && max_len <= hi;
-                AssertionResult {
-                    rule: rule.clone(),
-                    table: table.into(),
-                    column: col.into(),
-                    passed,
-                    row_count: total,
-                    failed_count: if err.is_empty() && !passed { 1 } else { 0 },
-                    error: if err.is_empty() && !passed {
-                        format!("length range [{}, {}] not within [{}, {}]", min_len, max_len, lo, hi)
-                    } else {
-                        err
-                    },
-                }
+                length_result(rule, table, col, lo, hi, false)
             }
             "expect_column_null_count_to_be_between" => {
                 let col = params.get("column").and_then(|v| v.as_str()).unwrap_or_default();
@@ -527,6 +593,7 @@ pub fn run_rules(table: &str, rules_json: &str) -> Vec<AssertionResult> {
                     passed,
                     row_count: total,
                     failed_count: if err.is_empty() && !passed { nulls } else { 0 },
+                    execution_error: !err.is_empty(),
                     error: if err.is_empty() && !passed {
                         format!("null count {} not within [{}, {}]", nulls, lo, hi)
                     } else {
@@ -552,6 +619,7 @@ pub fn run_rules(table: &str, rules_json: &str) -> Vec<AssertionResult> {
                     passed,
                     row_count: total,
                     failed_count: if err.is_empty() && !passed { 1 } else { 0 },
+                    execution_error: !err.is_empty(),
                     error: if err.is_empty() && !passed {
                         format!("row count {} != expected {}", total, expected)
                     } else {
@@ -582,6 +650,7 @@ pub fn run_rules(table: &str, rules_json: &str) -> Vec<AssertionResult> {
                         passed: false,
                         row_count: 0,
                         failed_count: 0,
+                        execution_error: true,
                         error: "empty value_set".into(),
                     }
                 } else {
@@ -594,6 +663,7 @@ pub fn run_rules(table: &str, rules_json: &str) -> Vec<AssertionResult> {
                         passed: err.is_empty() && matched == 0,
                         row_count: total,
                         failed_count: matched,
+                        execution_error: !err.is_empty(),
                         error: if err.is_empty() && matched > 0 {
                             format!("{} rows in forbidden set", matched)
                         } else {
@@ -615,6 +685,7 @@ pub fn run_rules(table: &str, rules_json: &str) -> Vec<AssertionResult> {
                     passed: err.is_empty() && matched == 0,
                     row_count: total,
                     failed_count: matched,
+                    execution_error: !err.is_empty(),
                     error: if err.is_empty() && matched > 0 {
                         format!("{} rows matched forbidden pattern", matched)
                     } else {
@@ -638,6 +709,7 @@ pub fn run_rules(table: &str, rules_json: &str) -> Vec<AssertionResult> {
                     passed: err.is_empty() && matched == 0,
                     row_count: total,
                     failed_count: matched,
+                    execution_error: !err.is_empty(),
                     error: if err.is_empty() && matched > 0 {
                         format!("{} rows failed strptime format '{}'", matched, format)
                     } else {
@@ -671,6 +743,7 @@ pub fn run_rules(table: &str, rules_json: &str) -> Vec<AssertionResult> {
                     passed: err.is_empty() && bad == 0,
                     row_count: total,
                     failed_count: bad,
+                    execution_error: !err.is_empty(),
                     error: if err.is_empty() && bad > 0 {
                         format!("{} adjacent inversions ({})", bad, if desc { "desc" } else { "asc" })
                     } else {
@@ -700,6 +773,7 @@ pub fn run_rules(table: &str, rules_json: &str) -> Vec<AssertionResult> {
                     passed,
                     row_count: total,
                     failed_count: if err.is_empty() && !passed { 1 } else { 0 },
+                    execution_error: !err.is_empty(),
                     error: if err.is_empty() && !passed {
                         format!("median {} not within [{}, {}]", val, lo, hi)
                     } else {
@@ -714,6 +788,7 @@ pub fn run_rules(table: &str, rules_json: &str) -> Vec<AssertionResult> {
                 passed: false,
                 row_count: 0,
                 failed_count: 0,
+                execution_error: true,
                 error: format!("unsupported rule: {}", rule),
             },
         };

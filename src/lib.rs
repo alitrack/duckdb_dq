@@ -83,6 +83,7 @@ fn expect_not_null_bind(bind: &BindInfo, table: &str, column: &str) -> Result<As
             passed: err.is_empty() && failed == 0,
             row_count,
             failed_count: failed,
+            execution_error: !err.is_empty(),
             error: err,
         }],
         cursor: 0,
@@ -120,6 +121,7 @@ fn expect_unique_bind(bind: &BindInfo, table: &str, column: &str) -> Result<Asse
             passed: err1.is_empty() && dupes == 0,
             row_count: total,
             failed_count: dupes,
+            execution_error: !err1.is_empty(),
             error: err1,
         }],
         cursor: 0,
@@ -147,6 +149,7 @@ fn expect_in_range_bind(
             passed: err.is_empty() && failed == 0,
             row_count,
             failed_count: failed,
+            execution_error: !err.is_empty(),
             error: err,
         }],
         cursor: 0,
@@ -171,6 +174,7 @@ fn expect_row_count_between_bind(
             passed: err.is_empty() && total >= lo && total <= hi,
             row_count: total,
             failed_count: if err.is_empty() && (total < lo || total > hi) { 1 } else { 0 },
+            execution_error: !err.is_empty(),
             error: err,
         }],
         cursor: 0,
@@ -197,6 +201,7 @@ fn expect_accepted_values_bind(
                 passed: false,
                 row_count: 0,
                 failed_count: 0,
+                execution_error: true,
                 error: "values list is empty".into(),
             }],
             cursor: 0,
@@ -214,6 +219,7 @@ fn expect_accepted_values_bind(
             passed: err.is_empty() && failed == 0,
             row_count,
             failed_count: failed,
+            execution_error: !err.is_empty(),
             error: err,
         }],
         cursor: 0,
@@ -245,6 +251,7 @@ fn expect_match_regex_bind(
             passed: err.is_empty() && failed == 0,
             row_count,
             failed_count: failed,
+            execution_error: !err.is_empty(),
             error: err,
         }],
         cursor: 0,
@@ -263,10 +270,7 @@ fn expect_relationship_bind(
     to_col: &str,
 ) -> Result<AssertionState, ExtensionError> {
     add_assertion_columns(bind);
-    let cond = format!(
-        "{} IS NOT NULL AND {} NOT IN (SELECT {} FROM {})",
-        column, column, to_col, to_table
-    );
+    let cond = validate::relationship_condition(column, to_table, to_col);
     let (total, matched, err) = count_rows(table, Some(&cond));
     let (row_count, failed) = if err.is_empty() { (total, matched) } else { (0, 0) };
     Ok(AssertionState {
@@ -277,6 +281,7 @@ fn expect_relationship_bind(
             passed: err.is_empty() && failed == 0,
             row_count,
             failed_count: failed,
+            execution_error: !err.is_empty(),
             error: err,
         }],
         cursor: 0,
@@ -317,6 +322,7 @@ fn metric_between_bind(
             passed,
             row_count: total,
             failed_count: if err.is_empty() && !passed { 1 } else { 0 },
+            execution_error: !err.is_empty(),
             error: err,
         }],
         cursor: 0,
@@ -354,6 +360,7 @@ fn expect_column_type_bind(
             passed,
             row_count: 0,
             failed_count: if err.is_empty() && !passed { 1 } else { 0 },
+            execution_error: !err.is_empty(),
             error: if err.is_empty() && !passed {
                 format!("actual type {} != expected {}", actual, expected)
             } else {
@@ -396,6 +403,7 @@ fn expect_table_column_count_between_bind(
             passed,
             row_count: ncols,
             failed_count: if err.is_empty() && !passed { 1 } else { 0 },
+            execution_error: !err.is_empty(),
             error: err,
         }],
         cursor: 0,
@@ -441,6 +449,7 @@ fn ratio_between_bind(
             passed,
             row_count: total,
             failed_count: if err.is_empty() && !passed { 1 } else { 0 },
+            execution_error: !err.is_empty(),
             error: err,
         }],
         cursor: 0,
@@ -478,6 +487,7 @@ fn quantile_between_bind(
             passed,
             row_count: total,
             failed_count: if err.is_empty() && !passed { 1 } else { 0 },
+            execution_error: !err.is_empty(),
             error: err,
         }],
         cursor: 0,
@@ -516,6 +526,7 @@ fn columns_unique_together_bind(
             passed: err.is_empty() && dupes == 0,
             row_count: total,
             failed_count: if err.is_empty() { dupes } else { 0 },
+            execution_error: !err.is_empty(),
             error: err,
         }],
         cursor: 0,
@@ -536,43 +547,10 @@ fn column_length_between_bind(
     hi: i64,
 ) -> Result<AssertionState, ExtensionError> {
     add_assertion_columns(bind);
-    let sql = format!(
-        "SELECT COUNT(*), COUNT({}), MIN(LENGTH({})), MAX(LENGTH({})) FROM {}",
-        column, column, column, table
-    );
-    let (total, checked, min_len, max_len, err) = match run_query_rows(&sql) {
-        Ok(rows) if !rows.is_empty() && rows[0].len() >= 4 => {
-            let total = rows[0][0].parse::<i64>().unwrap_or(-1);
-            let checked = rows[0][1].parse::<i64>().unwrap_or(-1);
-            let min_len = rows[0][2].parse::<i64>().unwrap_or(i64::MAX);
-            let max_len = rows[0][3].parse::<i64>().unwrap_or(i64::MIN);
-            (total, checked, min_len, max_len, String::new())
-        }
-        Ok(_) => (0, 0, i64::MAX, i64::MIN, "no rows returned".into()),
-        Err(e) => (0, 0, i64::MAX, i64::MIN, e.to_string()),
-    };
-    let passed = err.is_empty() && min_len >= lo && max_len <= hi;
-    let failed = if err.is_empty() {
-        let bad_lo = if min_len < lo { min_len } else { 0 };
-        let bad_hi = if max_len > hi { max_len } else { 0 };
-        bad_lo + bad_hi
-    } else {
-        0
-    };
     Ok(AssertionState {
-        results: vec![AssertionResult {
-            rule: "expect_column_length_between".into(),
-            table: table.into(),
-            column: column.into(),
-            passed,
-            row_count: total,
-            failed_count: failed,
-            error: if err.is_empty() && !passed {
-                format!("length range [{}, {}] not within [{}, {}] (checked {} rows)", min_len, max_len, lo, hi, checked)
-            } else {
-                err
-            },
-        }],
+        results: vec![validate::length_result(
+            "expect_column_length_between", table, column, lo, hi, true,
+        )],
         cursor: 0,
     })
 }
@@ -607,6 +585,7 @@ fn null_count_between_bind(
             passed,
             row_count: total,
             failed_count: if err.is_empty() && !passed { nulls } else { 0 },
+            execution_error: !err.is_empty(),
             error: if err.is_empty() && !passed {
                 format!("null count {} not within [{}, {}]", nulls, lo, hi)
             } else {
@@ -640,6 +619,7 @@ fn row_count_to_equal_bind(
             passed,
             row_count: total,
             failed_count: if err.is_empty() && !passed { 1 } else { 0 },
+            execution_error: !err.is_empty(),
             error: if err.is_empty() && !passed {
                 format!("row count {} != expected {}", total, expected)
             } else {
@@ -670,6 +650,7 @@ fn expect_custom_sql_bind(
             passed: err.is_empty() && failed == 0,
             row_count,
             failed_count: failed,
+            execution_error: !err.is_empty(),
             error: err,
         }],
         cursor: 0,
@@ -704,6 +685,7 @@ fn not_in_set_bind(
                 passed: false,
                 row_count: 0,
                 failed_count: 0,
+                execution_error: true,
                 error: "empty value set".into(),
             }],
             cursor: 0,
@@ -723,6 +705,7 @@ fn not_in_set_bind(
             passed: err.is_empty() && matched == 0,
             row_count: total,
             failed_count: matched,
+            execution_error: !err.is_empty(),
             error: if err.is_empty() && matched > 0 {
                 format!("{} rows in forbidden set [{}]", matched, values_csv)
             } else {
@@ -751,6 +734,7 @@ fn not_match_regex_bind(
             passed: err.is_empty() && matched == 0,
             row_count: total,
             failed_count: matched,
+            execution_error: !err.is_empty(),
             error: if err.is_empty() && matched > 0 {
                 format!("{} rows matched forbidden pattern", matched)
             } else {
@@ -783,6 +767,7 @@ fn match_date_format_bind(
             passed: err.is_empty() && matched == 0,
             row_count: total,
             failed_count: matched,
+            execution_error: !err.is_empty(),
             error: if err.is_empty() && matched > 0 {
                 format!("{} rows failed date format '{}'", matched, format)
             } else {
@@ -810,6 +795,7 @@ fn sorted_bind(
                 passed: false,
                 row_count: 0,
                 failed_count: 0,
+                execution_error: true,
                 error: format!("direction must be 'asc' or 'desc', got '{}'", direction),
             }],
             cursor: 0,
@@ -840,6 +826,7 @@ fn sorted_bind(
             passed: err.is_empty() && bad == 0,
             row_count: total,
             failed_count: bad,
+            execution_error: !err.is_empty(),
             error: if err.is_empty() && bad > 0 {
                 format!("{} adjacent inversions ({} order)", bad, direction)
             } else {
@@ -880,6 +867,7 @@ fn median_between_bind(
             passed,
             row_count: total,
             failed_count: if err.is_empty() && !passed { 1 } else { 0 },
+            execution_error: !err.is_empty(),
             error: if err.is_empty() && !passed {
                 format!("median {} not within [{}, {}]", val, lo, hi)
             } else {
@@ -1099,9 +1087,7 @@ unsafe extern "C" fn dq_run_fn(
     let rules_json = unsafe { reader2.read_str(0).to_string() };
 
     let results = validate::run_rules(&table, &rules_json);
-    let passed = results.iter().filter(|r| r.error.is_empty() && r.passed).count();
-    let failed = results.iter().filter(|r| r.error.is_empty() && !r.passed).count();
-    let errors = results.iter().filter(|r| !r.error.is_empty()).count();
+    let (passed, failed, errors) = validate::summarize(&results);
     let total = results.len();
     let passed_all = failed == 0 && errors == 0;
 
@@ -1154,15 +1140,13 @@ fn dq_dashboard_bind(bind: &BindInfo, table: &str, rules_json: &str) -> Result<D
 
     let results = validate::run_rules(table, rules_json);
     let total = results.len() as i64;
-    let passed = results.iter().filter(|r| r.error.is_empty() && r.passed).count() as i64;
-    let failed = results.iter().filter(|r| r.error.is_empty() && !r.passed).count() as i64;
-    let errors = results.iter().filter(|r| !r.error.is_empty()).count() as i64;
+    let (passed, failed, errors) = validate::summarize(&results);
     let pass_rate = if total > 0 { passed as f64 / total as f64 } else { 0.0 };
 
     // Failed-rule rows for the table panel
     let fail_rows: Vec<serde_json::Value> = results
         .iter()
-        .filter(|r| !r.passed || !r.error.is_empty())
+        .filter(|r| !r.passed || r.execution_error)
         .map(|r| {
             serde_json::json!([r.rule, r.column, r.row_count, r.failed_count, r.error])
         })
@@ -1172,7 +1156,7 @@ fn dq_dashboard_bind(bind: &BindInfo, table: &str, rules_json: &str) -> Result<D
     let bar_rows: Vec<serde_json::Value> = results
         .iter()
         .map(|r| {
-            let status = if !r.error.is_empty() {
+            let status = if r.execution_error {
                 "error"
             } else if r.passed {
                 "pass"
