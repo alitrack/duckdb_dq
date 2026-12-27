@@ -28,7 +28,20 @@ jobs:
           key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
 
       - name: Build
-        run: cargo build --release
+        run: cargo build --release --locked
 
       - name: Test
-        run: cargo test --release
+        run: cargo test --release --locked
+
+      - name: Check SQL assertions on DuckDB 1.5.6
+        run: |
+          set -euo pipefail
+          python3 -m venv .dq-cli
+          .dq-cli/bin/python -m pip install duckdb-cli==1.5.6
+          python3 extension-ci-tools/scripts/append_extension_metadata.py \
+            -l target/release/libdq.so -o dq.duckdb_extension -n dq \
+            -dv v1.5.6 -p linux_amd64 -ev v0.1.0
+          for file in test/assertion_counts.sql test/assertion_edges.sql; do
+            .dq-cli/bin/duckdb -unsigned -bail -list -noheader \
+              -cmd "LOAD './dq.duckdb_extension'" -f "$file"
+          done

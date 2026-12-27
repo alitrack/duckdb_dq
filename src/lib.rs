@@ -94,25 +94,7 @@ fn expect_not_null_bind(bind: &BindInfo, table: &str, column: &str) -> Result<As
 
 fn expect_unique_bind(bind: &BindInfo, table: &str, column: &str) -> Result<AssertionState, ExtensionError> {
     add_assertion_columns(bind);
-    let sql = format!("SELECT COUNT(*), COUNT(DISTINCT {}) FROM {}", column, table);
-    let (total, err1) = match run_query_rows(&sql) {
-        Ok(rows) if !rows.is_empty() && rows[0].len() >= 2 => (
-            rows[0][0].parse::<i64>().unwrap_or(-1),
-            String::new(),
-        ),
-        Ok(_) => (0, format!("no rows returned for {}", sql)),
-        Err(e) => (0, e.to_string()),
-    };
-    let dupes = if err1.is_empty() {
-        match run_query_rows(&format!("SELECT COUNT(DISTINCT {}) FROM {}", column, table)) {
-            Ok(rows) if !rows.is_empty() && !rows[0].is_empty() => {
-                total - rows[0][0].parse::<i64>().unwrap_or(-1)
-            }
-            _ => -1,
-        }
-    } else {
-        0
-    };
+    let (total, dupes, err1) = validate::duplicates(table, column);
     Ok(AssertionState {
         results: vec![AssertionResult {
             rule: "expect_unique".into(),
@@ -303,17 +285,9 @@ fn metric_between_bind(
     hi: f64,
 ) -> Result<AssertionState, ExtensionError> {
     add_assertion_columns(bind);
-    let sql = format!("SELECT COUNT(*), {} FROM {}", metric_expr, table);
-    let (total, val, err) = match run_query_rows(&sql) {
-        Ok(rows) if !rows.is_empty() && rows[0].len() >= 2 => {
-            let total = rows[0][0].parse::<i64>().unwrap_or(-1);
-            let v = rows[0][1].parse::<f64>().unwrap_or(f64::NAN);
-            (total, v, String::new())
-        }
-        Ok(_) => (0, f64::NAN, "no rows returned".into()),
-        Err(e) => (0, f64::NAN, e.to_string()),
-    };
-    let passed = err.is_empty() && !val.is_nan() && val >= lo && val <= hi;
+    let (total, passed, err) = validate::metric_check(
+        table, metric_expr, &validate::metric_bound(lo), &validate::metric_bound(hi),
+    );
     Ok(AssertionState {
         results: vec![AssertionResult {
             rule: rule.into(),
@@ -330,7 +304,7 @@ fn metric_between_bind(
 }
 
 // ─── expect_column_type(table, col, expected_type) ──────────────────────
-// Compares against duckdb_columns() logical type, case-insensitively.
+// Compares against the resolved logical type, case-insensitively.
 
 fn expect_column_type_bind(
     bind: &BindInfo,
@@ -339,17 +313,7 @@ fn expect_column_type_bind(
     expected: &str,
 ) -> Result<AssertionState, ExtensionError> {
     add_assertion_columns(bind);
-    let esc = |s: &str| s.replace('\'', "''");
-    let sql = format!(
-        "SELECT data_type FROM duckdb_columns() WHERE table_name = '{}' AND column_name = '{}'",
-        esc(table),
-        esc(column)
-    );
-    let (actual, err) = match run_query_rows(&sql) {
-        Ok(rows) if !rows.is_empty() && !rows[0].is_empty() => (rows[0][0].clone(), String::new()),
-        Ok(_) => (String::new(), format!("column {}.{} not found", table, column)),
-        Err(e) => (String::new(), e.to_string()),
-    };
+    let (actual, err) = validate::column_type(table, column);
     let norm = |s: &str| s.trim().to_uppercase();
     let passed = err.is_empty() && norm(&actual) == norm(expected);
     Ok(AssertionState {
@@ -381,19 +345,7 @@ fn expect_table_column_count_between_bind(
     hi: i64,
 ) -> Result<AssertionState, ExtensionError> {
     add_assertion_columns(bind);
-    let esc = table.replace('\'', "''");
-    let sql = format!(
-        "SELECT COUNT(*) FROM duckdb_columns() WHERE table_name = '{}'",
-        esc
-    );
-    let (ncols, err) = match run_query_rows(&sql) {
-        Ok(rows) if !rows.is_empty() && !rows[0].is_empty() => (
-            rows[0][0].parse::<i64>().unwrap_or(-1),
-            String::new(),
-        ),
-        Ok(_) => (0, "no rows returned".into()),
-        Err(e) => (0, e.to_string()),
-    };
+    let (ncols, err) = validate::column_count(table);
     let passed = err.is_empty() && ncols >= lo && ncols <= hi;
     Ok(AssertionState {
         results: vec![AssertionResult {
@@ -505,19 +457,7 @@ fn columns_unique_together_bind(
 ) -> Result<AssertionState, ExtensionError> {
     add_assertion_columns(bind);
     let cols_sql = cols.join(", ");
-    let sql = format!(
-        "SELECT COUNT(*), COUNT(DISTINCT ({})::VARCHAR) FROM {}",
-        cols_sql, table
-    );
-    let (total, dupes, err) = match run_query_rows(&sql) {
-        Ok(rows) if !rows.is_empty() && rows[0].len() >= 2 => {
-            let total = rows[0][0].parse::<i64>().unwrap_or(-1);
-            let distinct = rows[0][1].parse::<i64>().unwrap_or(-1);
-            (total, total - distinct, String::new())
-        }
-        Ok(_) => (0, 0, "no rows returned".into()),
-        Err(e) => (0, 0, e.to_string()),
-    };
+    let (total, dupes, err) = validate::duplicates(table, &cols_sql);
     Ok(AssertionState {
         results: vec![AssertionResult {
             rule: "expect_columns_unique_together".into(),

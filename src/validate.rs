@@ -61,6 +61,90 @@ fn failure_messages_are_not_execution_errors() {
     ]), (1, 2, 1));
 }
 
+// Resolve the relation on the same secondary connection used by the assertions.
+// pragma_table_info binds one table or view and rejects missing names.
+fn columns(table: &str) -> Result<Vec<Vec<String>>, String> {
+    let name = table.replace('\'', "''");
+    run_query_rows(&format!("SELECT name, type FROM pragma_table_info('{name}')"))
+        .map_err(|e| e.to_string())
+}
+
+pub(crate) fn column_type(table: &str, column: &str) -> (String, String) {
+    let rows = match columns(table) {
+        Ok(rows) => rows,
+        Err(e) => return (String::new(), e),
+    };
+    let key = column.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
+        .map(|s| s.replace("\"\"", "\""))
+        .unwrap_or_else(|| column.into());
+    for row in rows {
+        if let [name, ty] = row.as_slice() {
+            if name.eq_ignore_ascii_case(&key) {
+                return (ty.clone(), String::new());
+            }
+        }
+    }
+    (String::new(), format!("column {table}.{column} not found"))
+}
+
+pub(crate) fn column_count(table: &str) -> (i64, String) {
+    match columns(table) {
+        Ok(rows) => (rows.len() as i64, String::new()),
+        Err(e) => (0, e),
+    }
+}
+
+fn count_pair(sql: &str) -> (i64, i64, String) {
+    let rows = match run_query_rows(sql) {
+        Ok(rows) => rows,
+        Err(e) => return (0, 0, e.to_string()),
+    };
+    if let [row] = rows.as_slice() {
+        if let [total, count] = row.as_slice() {
+            if let (Ok(total), Ok(count)) = (total.parse(), count.parse()) {
+                return (total, count, String::new());
+            }
+        }
+    }
+    (0, 0, "invalid aggregate result".into())
+}
+
+pub(crate) fn duplicates(table: &str, key: &str) -> (i64, i64, String) {
+    // COUNT(DISTINCT scalar) skips NULL. A multi-column key is a typed tuple.
+    count_pair(&format!(
+        "SELECT count(*), count(*) - count(DISTINCT ({key})) FROM {table}"
+    ))
+}
+
+pub(crate) fn metric_bound(value: f64) -> String {
+    if value.is_infinite() {
+        format!("'{value}'::DOUBLE")
+    } else if value.is_nan() {
+        "NULL".into()
+    } else {
+        value.to_string()
+    }
+}
+
+fn bound(params: &Value, key: &str, fallback: f64) -> String {
+    match params.get(key) {
+        Some(Value::Number(n)) => n.as_i64().map(|v| v.to_string())
+            .or_else(|| n.as_u64().map(|v| v.to_string()))
+            .unwrap_or_else(|| n.as_f64().unwrap_or(fallback).to_string()),
+        _ => format!("{fallback:e}"),
+    }
+}
+
+// Compare before converting query results to text. A round trip through f64
+// would erase low BIGINT bits and high-scale DECIMAL differences.
+pub(crate) fn metric_check(table: &str, agg: &str, lo: &str, hi: &str) -> (i64, bool, String) {
+    let (total, ok, err) = count_pair(&format!(
+        "SELECT n, CASE WHEN v >= {lo} AND v <= {hi} THEN 1 ELSE 0 END \
+         FROM (SELECT count(*) AS n, {agg} AS v FROM {table}) AS metrics"
+    ));
+    (total, ok == 1, err)
+}
+
 pub(crate) fn relationship_condition(col: &str, to_table: &str, to_col: &str) -> String {
     // A NULL in the reference set would turn every missing match into UNKNOWN.
     format!("{col} IS NOT NULL AND {col} NOT IN (SELECT {to_col} FROM {to_table} WHERE {to_col} IS NOT NULL)")
@@ -195,24 +279,7 @@ pub fn run_rules(table: &str, rules_json: &str) -> Vec<AssertionResult> {
             }
             "expect_column_values_unique" => {
                 let col = params.get("column").and_then(|v| v.as_str()).unwrap_or_default();
-                let (total, err) = match run_query_rows(&format!(
-                    "SELECT COUNT(*), COUNT(DISTINCT {}) FROM {}", col, table
-                )) {
-                    Ok(rows) if !rows.is_empty() && rows[0].len() >= 2 => (
-                        rows[0][0].parse::<i64>().unwrap_or(-1),
-                        String::new(),
-                    ),
-                    Ok(_) => (0, "no rows returned".into()),
-                    Err(e) => (0, e.to_string()),
-                };
-                let dupes = if err.is_empty() {
-                    match run_query_rows(&format!("SELECT COUNT(DISTINCT {}) FROM {}", col, table)) {
-                        Ok(rows) if !rows.is_empty() && !rows[0].is_empty() => {
-                            total - rows[0][0].parse::<i64>().unwrap_or(-1)
-                        }
-                        _ => -1,
-                    }
-                } else { 0 };
+                let (total, dupes, err) = duplicates(table, col);
                 AssertionResult {
                     rule: rule.clone(),
                     table: table.into(),
@@ -226,28 +293,10 @@ pub fn run_rules(table: &str, rules_json: &str) -> Vec<AssertionResult> {
             }
             "expect_column_values_in_range" => {
                 let col = params.get("column").and_then(|v| v.as_str()).unwrap_or_default();
-                let lo = params.get("min").and_then(|v| v.as_f64()).unwrap_or(f64::MIN);
-                let hi = params.get("max").and_then(|v| v.as_f64()).unwrap_or(f64::MAX);
+                let lo = bound(params, "min", f64::MIN);
+                let hi = bound(params, "max", f64::MAX);
                 let cond = format!("{} IS NULL OR {} < {} OR {} > {}", col, col, lo, col, hi);
                 let (total, matched, err) = count_rows(table, Some(&cond));
-                AssertionResult {
-                    rule: rule.clone(),
-                    table: table.into(),
-                    column: col.into(),
-                    passed: err.is_empty() && matched == 0,
-                    row_count: total,
-                    failed_count: matched,
-                    execution_error: !err.is_empty(),
-                    error: err,
-                }
-            }
-            "expect_column_values_match_regex" => {
-                let col = params.get("column").and_then(|v| v.as_str()).unwrap_or_default();
-                let pat = params.get("pattern").and_then(|v| v.as_str()).unwrap_or_default();
-                let (total, matched, err) = count_rows(
-                    table,
-                    Some(&format!("{} IS NULL OR NOT regexp_matches(CAST({} AS VARCHAR), '{}')", col, col, pat)),
-                );
                 AssertionResult {
                     rule: rule.clone(),
                     table: table.into(),
@@ -262,8 +311,8 @@ pub fn run_rules(table: &str, rules_json: &str) -> Vec<AssertionResult> {
             "expect_column_values_to_be_between" => {
                 // alias of in_range for GX naming compat
                 let col = params.get("column").and_then(|v| v.as_str()).unwrap_or_default();
-                let lo = params.get("min").and_then(|v| v.as_f64()).unwrap_or(f64::MIN);
-                let hi = params.get("max").and_then(|v| v.as_f64()).unwrap_or(f64::MAX);
+                let lo = bound(params, "min", f64::MIN);
+                let hi = bound(params, "max", f64::MAX);
                 let cond = format!("{} IS NULL OR {} < {} OR {} > {}", col, col, lo, col, hi);
                 let (total, matched, err) = count_rows(table, Some(&cond));
                 AssertionResult {
@@ -312,7 +361,7 @@ pub fn run_rules(table: &str, rules_json: &str) -> Vec<AssertionResult> {
                     }
                 }
             }
-            "expect_column_values_to_match_regex" => {
+            "expect_column_values_match_regex" | "expect_column_values_to_match_regex" => {
                 let col = params.get("column").and_then(|v| v.as_str()).unwrap_or_default();
                 let pat = params.get("pattern").and_then(|v| v.as_str()).unwrap_or_default().replace('\'', "''");
                 let cond = format!(
@@ -366,18 +415,7 @@ pub fn run_rules(table: &str, rules_json: &str) -> Vec<AssertionResult> {
             "expect_table_column_count_between" => {
                 let min = params.get("min").and_then(|v| v.as_i64()).unwrap_or(0);
                 let max = params.get("max").and_then(|v| v.as_i64()).unwrap_or(i64::MAX);
-                let esc = table.replace('\'', "''");
-                let (ncols, err) = match run_query_rows(&format!(
-                    "SELECT COUNT(*) FROM duckdb_columns() WHERE table_name = '{}'",
-                    esc
-                )) {
-                    Ok(rows) if !rows.is_empty() && !rows[0].is_empty() => (
-                        rows[0][0].parse::<i64>().unwrap_or(-1),
-                        String::new(),
-                    ),
-                    Ok(_) => (0, "no rows returned".into()),
-                    Err(e) => (0, e.to_string()),
-                };
+                let (ncols, err) = column_count(table);
                 AssertionResult {
                     rule: rule.clone(),
                     table: table.into(),
@@ -396,8 +434,8 @@ pub fn run_rules(table: &str, rules_json: &str) -> Vec<AssertionResult> {
             | "expect_column_sum_to_be_between"
             | "expect_column_distinct_count_to_be_between") => {
                 let col = params.get("column").and_then(|v| v.as_str()).unwrap_or_default();
-                let lo = params.get("min").and_then(|v| v.as_f64()).unwrap_or(f64::MIN);
-                let hi = params.get("max").and_then(|v| v.as_f64()).unwrap_or(f64::MAX);
+                let lo = bound(params, "min", f64::MIN);
+                let hi = bound(params, "max", f64::MAX);
                 let agg = match rule_str {
                     "expect_column_min_to_be_between" => format!("MIN({})", col),
                     "expect_column_max_to_be_between" => format!("MAX({})", col),
@@ -406,17 +444,7 @@ pub fn run_rules(table: &str, rules_json: &str) -> Vec<AssertionResult> {
                     "expect_column_sum_to_be_between" => format!("SUM({})", col),
                     _ => format!("COUNT(DISTINCT {})", col),
                 };
-                let sql = format!("SELECT COUNT(*), {} FROM {}", agg, table);
-                let (total, val, err) = match run_query_rows(&sql) {
-                    Ok(rows) if !rows.is_empty() && rows[0].len() >= 2 => {
-                        let total = rows[0][0].parse::<i64>().unwrap_or(-1);
-                        let v = rows[0][1].parse::<f64>().unwrap_or(f64::NAN);
-                        (total, v, String::new())
-                    }
-                    Ok(_) => (0, f64::NAN, "no rows returned".into()),
-                    Err(e) => (0, f64::NAN, e.to_string()),
-                };
-                let passed = err.is_empty() && !val.is_nan() && val >= lo && val <= hi;
+                let (total, passed, err) = metric_check(table, &agg, &lo, &hi);
                 AssertionResult {
                     rule: rule.clone(),
                     table: table.into(),
@@ -431,16 +459,7 @@ pub fn run_rules(table: &str, rules_json: &str) -> Vec<AssertionResult> {
             "expect_column_to_be_of_type" => {
                 let col = params.get("column").and_then(|v| v.as_str()).unwrap_or_default();
                 let expected = params.get("type").and_then(|v| v.as_str()).unwrap_or_default();
-                let esc = |s: &str| s.replace('\'', "''");
-                let (actual, err) = match run_query_rows(&format!(
-                    "SELECT data_type FROM duckdb_columns() WHERE table_name = '{}' AND column_name = '{}'",
-                    esc(table),
-                    esc(col)
-                )) {
-                    Ok(rows) if !rows.is_empty() && !rows[0].is_empty() => (rows[0][0].clone(), String::new()),
-                    Ok(_) => (String::new(), format!("column {}.{} not found", table, col)),
-                    Err(e) => (String::new(), e.to_string()),
-                };
+                let (actual, err) = column_type(table, col);
                 let norm = |s: &str| s.trim().to_uppercase();
                 let passed = err.is_empty() && norm(&actual) == norm(expected);
                 AssertionResult {
@@ -540,19 +559,7 @@ pub fn run_rules(table: &str, rules_json: &str) -> Vec<AssertionResult> {
                     }
                 } else {
                     let cols_sql = cols.join(", ");
-                    let sql = format!(
-                        "SELECT COUNT(*), COUNT(DISTINCT ({})::VARCHAR) FROM {}",
-                        cols_sql, table
-                    );
-                    let (total, dupes, err) = match run_query_rows(&sql) {
-                        Ok(rows) if !rows.is_empty() && rows[0].len() >= 2 => {
-                            let total = rows[0][0].parse::<i64>().unwrap_or(-1);
-                            let distinct = rows[0][1].parse::<i64>().unwrap_or(-1);
-                            (total, total - distinct, String::new())
-                        }
-                        Ok(_) => (0, 0, "no rows returned".into()),
-                        Err(e) => (0, 0, e.to_string()),
-                    };
+                    let (total, dupes, err) = duplicates(table, &cols_sql);
                     AssertionResult {
                         rule: rule.clone(),
                         table: table.into(),
