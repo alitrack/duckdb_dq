@@ -31,7 +31,7 @@ jobs:
         run: cargo build --release --locked
 
       - name: Test
-        run: cargo test --release --locked
+        run: cargo test --workspace --release --locked
 
       - name: Check SQL assertions on DuckDB 1.5.6
         run: |

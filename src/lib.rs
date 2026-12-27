@@ -25,8 +25,7 @@ use quack_rs::types::TypeId;
 use quack_rs::vector::{VectorReader, VectorWriter};
 
 
-mod compile;
-pub use compile::compile;
+pub use dq_core::compile;
 mod engine;
 mod validate;
 

@@ -9,7 +9,12 @@ description = "Data quality assertion framework for DuckDB — SQL-native expect
 name = "dq"
 crate-type = ["cdylib", "rlib"]
 
+[workspace]
+members = ["dq-core"]
+resolver = "2"
+
 [dependencies]
+dq-core = { path = "dq-core" }
 quack-rs = { version = "0.15", features = ["duckdb-1-5"] }
 libduckdb-sys = { version = ">=1.5.4, <2", features = ["loadable-extension"] }
 serde = { version = "1", features = ["derive"] }

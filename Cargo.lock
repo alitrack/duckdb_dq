@@ -121,9 +121,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "dq-core"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "duckdb_dq"
 version = "0.1.0"
 dependencies = [
+ "dq-core",
  "libduckdb-sys",
  "once_cell",
  "quack-rs",
