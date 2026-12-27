@@ -90,6 +90,52 @@ fn bounds(expr: &str, min: &str, max: &str, count: bool) -> Result<String> {
     Ok(parts.join(" OR "))
 }
 
+/// Heuristics for SUMMARIZE (approximate) or exact profiles. Not constraints.
+pub struct Signals {
+    pub many_nulls: bool,
+    pub low_cardinality: bool,
+    pub heavy_repetition: bool,
+}
+
+pub fn signals(count: f64, null_pct: f64, distinct: f64) -> Signals {
+    Signals {
+        many_nulls: null_pct > 10.0,
+        low_cardinality: distinct > 0.0 && distinct <= 2.0 && count >= 5.0,
+        heavy_repetition: count >= 100.0 && distinct > 0.0 && distinct / count < 0.01,
+    }
+}
+
+/// Derive opt-in checks from exact counts. Never infer a key from approximate counts.
+pub fn suggest(rows: u64, present: u64, distinct: u64) -> Result<(Signals, bool)> {
+    if distinct > present || present > rows || (distinct == 0) != (present == 0) {
+        return Err("invalid profile");
+    }
+    let pct = 100.0 * (rows - present) as f64 / rows.max(1) as f64;
+    Ok((
+        signals(rows as f64, pct, distinct as f64),
+        rows > 1 && rows == distinct,
+    ))
+}
+
+#[test]
+fn profile_boundaries() {
+    assert!(!signals(100.0, 10.0, 1.0).heavy_repetition);
+    assert!(!signals(4.0, 10.0, 2.0).low_cardinality);
+    assert!(signals(5.0, 10.0, 2.0).low_cardinality);
+    assert!(!suggest(10, 9, 9).unwrap().0.many_nulls);
+    assert!(suggest(101, 50, 1).unwrap().0.heavy_repetition);
+    assert!(suggest(5, 0, 0).unwrap().0.many_nulls);
+    assert!(suggest(2, 2, 2).unwrap().1);
+    for n in [0, 1] {
+        assert!(!suggest(n, n, n).unwrap().1);
+    }
+    let n = 9_007_199_254_740_993;
+    assert!(!suggest(n, n, n - 1).unwrap().1);
+    assert!(suggest(3, 4, 1).is_err());
+    assert!(suggest(3, 1, 2).is_err());
+    assert!(suggest(3, 1, 0).is_err());
+}
+
 /// Return one native DuckDB violation query. The caller must provide a candidate relation.
 pub fn compile(json: &str) -> Result<String> {
     let rule: Rule = serde_json::from_str(json).map_err(|_| "invalid rule JSON or fields")?;

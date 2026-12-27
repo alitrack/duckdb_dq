@@ -935,7 +935,8 @@ fn suggest_bind(bind: &BindInfo, table: &str) -> Result<SuggestState, ExtensionE
             }
 
             // High null ratio → not-null check
-            if null_pct > 10.0 {
+            let signals = dq_core::signals(count, null_pct, distinct);
+            if signals.many_nulls {
                 rows.push((
                     "expect_column_values_not_null".into(),
                     col.clone(),
@@ -946,7 +947,7 @@ fn suggest_bind(bind: &BindInfo, table: &str) -> Result<SuggestState, ExtensionE
             }
 
             // Near-constant column (distinct ≤ 2, non-key) → value-set check
-            if distinct > 0.0 && distinct <= 2.0 && count >= 5.0 {
+            if signals.low_cardinality {
                 rows.push((
                     "expect_column_values_to_be_in_set".into(),
                     col.clone(),
@@ -957,7 +958,7 @@ fn suggest_bind(bind: &BindInfo, table: &str) -> Result<SuggestState, ExtensionE
             }
 
             // Massive duplication (distinct/count < 1%) → unique-check candidate
-            if count >= 100.0 && distinct > 0.0 && (distinct / count) < 0.01 {
+            if signals.heavy_repetition {
                 rows.push((
                     "expect_column_values_unique".into(),
                     col.clone(),
