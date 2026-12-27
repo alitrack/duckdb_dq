@@ -1,6 +1,6 @@
 # duckdb_dq
 
-Data quality assertion framework for DuckDB — SQL-native `expect_*` rules, profiling, and persisted quality reports. Zero Python, zero external services: everything runs inside DuckDB on a persistent secondary connection, so DuckDB's vectorized engine does all the counting.
+Data quality assertion framework for DuckDB — SQL-native `expect_*` rules, profiling, and persisted quality reports. DuckDB runs the checks without Python or external services. Table assertions use a secondary connection. `dq_compile` builds SQL for execution by the caller.
 
 ## Functions
 
@@ -86,6 +86,40 @@ SELECT * FROM dq_suggest('sales');
 -- → high-severity NULL / duplication / near-constant signals, each with
 --   ready-to-run params you can feed into validate_expectations
 ```
+
+## Compile a rule for a local batch
+
+`dq_compile(VARCHAR)` returns one violation query as text without reading data.
+Rust callers can also use `dq::compile(&str)`. The rule format below is independent
+of the batch format accepted by `validate_expectations`.
+
+```sql
+SELECT dq_compile('{"rule":"unique","column":"id"}');
+-- Execute the returned SELECT under a candidate CTE in the consuming connection.
+WITH candidate AS MATERIALIZED (SELECT * FROM (VALUES (1),(1),(2)) t(id))
+SELECT * FROM candidate QUALIFY count(*) OVER (PARTITION BY "id") > 1;
+```
+
+Always bind `candidate` explicitly to the intended data. Otherwise a stored table
+of that name may be used. The consumer needs only DuckDB. Reject SQL NULL results
+(NULL input), compilation errors and execution errors. Only a successfully executed
+query returning no rows passes. Verify the schema before execution.
+
+| Rule | Example fields | Rows returned |
+|---|---|---|
+| `not_null` | `"column":"id"` | NULLs |
+| `unique` | `"column":"id"` | Every member of a duplicate group, including repeated NULLs |
+| `pair` | `"column":"id","other":"day"` | All rows with a repeated two-column key |
+| `accepted_values` | `"column":"status","values":["A","B"]` | NULLs or values outside the set after bytewise VARCHAR comparison |
+| `range` | `"column":"price","min":"0.01"` | Non-NULL numeric values outside inclusive bounds |
+| `row_count` | `"min":"1","max":"10"` | One `actual_rows` summary if outside inclusive bounds |
+
+Supply at least one bound as a string. An empty bound means omitted. Counts take
+up to 18 unsigned digits. Range bounds accept an optional minus and up to 18 digits
+on each side of the decimal point. DuckDB applies its normal type coercions when
+executing comparisons. Use compatible fixed-point types for monetary data.
+Column names and set members must be nonempty and exclude controls, semicolons,
+dollar signs and braces. Column names must be trimmed. Set members must be distinct.
 
 ## Design
 

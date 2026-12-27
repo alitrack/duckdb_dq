@@ -10,7 +10,8 @@
 //!   dq_run(name, table, json)            → scalar: run rule set + persist report row
 //!   dq_reports()                         → table : persisted report history
 //!
-//! All assertions compile to SQL and execute on a persistent secondary
+//! dq_compile(rule_json) returns SQL for execution in the caller’s scope.
+//! Table assertions compile to SQL and execute on a persistent secondary
 //! connection, so DuckDB's vectorized engine does the counting — zero
 //! per-row Rust work.
 
@@ -24,6 +25,8 @@ use quack_rs::types::TypeId;
 use quack_rs::vector::{VectorReader, VectorWriter};
 
 
+mod compile;
+pub use compile::compile;
 mod engine;
 mod validate;
 
@@ -1022,6 +1025,34 @@ unsafe extern "C" fn disconnect_fn(
     }
 }
 
+unsafe extern "C" fn dq_compile_fn(
+    info: duckdb_function_info,
+    input: duckdb_data_chunk,
+    output: duckdb_vector,
+) {
+    // SAFETY: registered with one VARCHAR input and a VARCHAR result.
+    unsafe {
+        let reader = VectorReader::new(input, 0);
+        let mut writer = VectorWriter::new(output);
+        for i in 0..reader.row_count() {
+            if !reader.is_valid(i) {
+                writer.set_null(i);
+                continue;
+            }
+            match compile(reader.read_str(i)) {
+                Ok(sql) => writer.write_str(i, &sql),
+                Err(reason) => {
+                    // All reasons are static ASCII strings without interior NULs.
+                    let message = std::ffi::CString::new(format!("dq_compile: {reason}"));
+                    let msg = message.as_deref().unwrap_or(c"dq_compile: invalid rule");
+                    libduckdb_sys::duckdb_scalar_function_set_error(info, msg.as_ptr());
+                    return;
+                }
+            }
+        }
+    }
+}
+
 unsafe extern "C" fn dq_run_fn(
     info: duckdb_function_info,
     input: duckdb_data_chunk,
@@ -1701,6 +1732,10 @@ fn register(con: &Connection) -> Result<(), ExtensionError> {
 
     // dq_run(name, table, json) → scalar
     unsafe {
+        ScalarFunctionBuilder::new("dq_compile")
+            .param(TypeId::Varchar)
+            .returns(TypeId::Varchar)
+            .function(dq_compile_fn).register(raw_con)?;
         ScalarFunctionBuilder::new("dq_disconnect")
             .returns(TypeId::Boolean)
             .volatile()

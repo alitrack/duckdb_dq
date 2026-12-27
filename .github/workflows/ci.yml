@@ -45,4 +45,5 @@ jobs:
             .dq-cli/bin/duckdb -unsigned -bail -list -noheader \
               -cmd "LOAD './dq.duckdb_extension'" -f "$file"
           done
+          timeout 60 .dq-cli/bin/python test/compile.py ./dq.duckdb_extension
           timeout 60 .dq-cli/bin/python test/isolation.py ./dq.duckdb_extension
